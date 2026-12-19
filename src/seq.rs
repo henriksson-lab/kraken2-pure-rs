@@ -1,32 +1,250 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufReader, Read};
 
 use crate::types::{Sequence, SequenceFormat};
 
 /// Batched sequence reader for FASTA/FASTQ files.
 /// Replaces the C++ BatchSequenceReader (which wraps kseq.h).
 /// Uses a simple line-based parser to match kseq.h behavior exactly.
-/// Supports gzip and bzip2 compressed input (auto-detected by file extension).
+/// Supports gzip and bzip2 compressed input (auto-detected by magic bytes).
 pub struct BatchSequenceReader {
-    reader: BufReader<Box<dyn Read + Send>>,
+    kseq: KSeq,
     seqs: Vec<Sequence>,
     curr: usize,
     size: usize,
     file_format: SequenceFormat,
-    /// If set, the next record's header line has already been read.
-    peeked_line: Option<String>,
-    /// Scratch buffer reused across `read_line` calls — avoids allocating
-    /// a fresh String per FASTA/FASTQ line in the hot path.
-    line_buf: String,
 }
 
-/// Open a file, auto-detecting compression from extension.
+// ---------------------------------------------------------------------------
+// Byte-exact port of kseq.h (KSEQ_INIT(int, read), 16384-byte buffer), which
+// the C++ BatchSequenceReader wraps. Record boundaries, name/comment split,
+// CR handling, empty-line skipping and the -2 "bad quality" return all follow
+// kseq_read() so that every input parses as it does in C++.
+// ---------------------------------------------------------------------------
+
+const KS_BUFSIZE: usize = 16384;
+const KS_SEP_SPACE: i32 = 0;
+const KS_SEP_LINE: i32 = 2;
+
+/// C-locale `isspace`.
+#[inline]
+fn c_isspace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+struct KStream {
+    f: Box<dyn Read + Send>,
+    buf: Vec<u8>,
+    begin: usize,
+    end: usize,
+    is_eof: bool,
+}
+
+impl KStream {
+    fn new(f: Box<dyn Read + Send>) -> Self {
+        KStream { f, buf: vec![0u8; KS_BUFSIZE], begin: 0, end: 0, is_eof: false }
+    }
+
+    /// `read(2)` into the buffer; read errors are treated as end of file.
+    fn fill(&mut self) -> usize {
+        loop {
+            match self.f.read(&mut self.buf) {
+                Ok(n) => return n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return 0,
+            }
+        }
+    }
+
+    #[inline]
+    fn eof(&self) -> bool {
+        self.is_eof && self.begin >= self.end
+    }
+
+    #[inline]
+    fn getc(&mut self) -> i32 {
+        if self.is_eof && self.begin >= self.end {
+            return -1;
+        }
+        if self.begin >= self.end {
+            self.begin = 0;
+            self.end = self.fill();
+            if self.end == 0 {
+                self.is_eof = true;
+                return -1;
+            }
+        }
+        let c = self.buf[self.begin] as i32;
+        self.begin += 1;
+        c
+    }
+
+    fn getuntil2(
+        &mut self,
+        delimiter: i32,
+        s: &mut Vec<u8>,
+        mut dret: Option<&mut i32>,
+        append: bool,
+    ) -> i64 {
+        let mut gotany = false;
+        if let Some(d) = dret.as_deref_mut() {
+            *d = 0;
+        }
+        if !append {
+            s.clear();
+        }
+        loop {
+            if self.begin >= self.end {
+                if !self.is_eof {
+                    self.begin = 0;
+                    self.end = self.fill();
+                    if self.end == 0 {
+                        self.is_eof = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let window = &self.buf[self.begin..self.end];
+            let off = if delimiter == KS_SEP_LINE {
+                window.iter().position(|&b| b == b'\n')
+            } else {
+                // KS_SEP_SPACE (the only other mode kseq_read uses)
+                window.iter().position(|&b| c_isspace(b))
+            };
+            let i = match off {
+                Some(o) => self.begin + o,
+                None => self.end,
+            };
+            gotany = true;
+            s.extend_from_slice(&self.buf[self.begin..i]);
+            self.begin = i + 1;
+            if i < self.end {
+                if let Some(d) = dret.as_deref_mut() {
+                    *d = self.buf[i] as i32;
+                }
+                break;
+            }
+        }
+        if !gotany && self.eof() {
+            return -1;
+        }
+        if delimiter == KS_SEP_LINE && s.len() > 1 && s[s.len() - 1] == b'\r' {
+            s.pop();
+        }
+        s.len() as i64
+    }
+}
+
+struct KSeq {
+    f: KStream,
+    name: Vec<u8>,
+    comment: Vec<u8>,
+    seq: Vec<u8>,
+    qual: Vec<u8>,
+    last_char: i32,
+}
+
+impl KSeq {
+    fn new(f: Box<dyn Read + Send>) -> Self {
+        KSeq {
+            f: KStream::new(f),
+            name: Vec::new(),
+            comment: Vec::new(),
+            seq: Vec::new(),
+            qual: Vec::new(),
+            last_char: 0,
+        }
+    }
+
+    /// Returns >=0 (sequence length), -1 (end of file), -2 (truncated or
+    /// mismatched quality string), exactly as kseq_read().
+    fn read(&mut self) -> i64 {
+        let ks = &mut self.f;
+        let mut c: i32;
+        if self.last_char == 0 {
+            loop {
+                c = ks.getc();
+                if c == -1 || c == b'>' as i32 || c == b'@' as i32 {
+                    break;
+                }
+            }
+            if c == -1 {
+                return -1;
+            }
+            self.last_char = c;
+        }
+        self.comment.clear();
+        self.seq.clear();
+        self.qual.clear();
+        c = 0;
+        if ks.getuntil2(KS_SEP_SPACE, &mut self.name, Some(&mut c), false) < 0 {
+            return -1;
+        }
+        if c != b'\n' as i32 {
+            ks.getuntil2(KS_SEP_LINE, &mut self.comment, None, false);
+        }
+        loop {
+            c = ks.getc();
+            if c == -1 || c == b'>' as i32 || c == b'+' as i32 || c == b'@' as i32 {
+                break;
+            }
+            if c == b'\n' as i32 {
+                continue;
+            }
+            self.seq.push(c as u8);
+            ks.getuntil2(KS_SEP_LINE, &mut self.seq, None, true);
+        }
+        if c == b'>' as i32 || c == b'@' as i32 {
+            self.last_char = c;
+        }
+        if c != b'+' as i32 {
+            return self.seq.len() as i64;
+        }
+        loop {
+            c = ks.getc();
+            if c == -1 || c == b'\n' as i32 {
+                break;
+            }
+        }
+        if c == -1 {
+            return -2;
+        }
+        while ks.getuntil2(KS_SEP_LINE, &mut self.qual, None, true) >= 0
+            && self.qual.len() < self.seq.len()
+        {}
+        self.last_char = 0;
+        if self.seq.len() != self.qual.len() {
+            return -2;
+        }
+        self.seq.len() as i64
+    }
+}
+
+#[inline]
+fn assign_bytes(dst: &mut String, src: &[u8]) {
+    dst.clear();
+    match std::str::from_utf8(src) {
+        Ok(s) => dst.push_str(s),
+        Err(_) => dst.push_str(&String::from_utf8_lossy(src)),
+    }
+}
+
+/// Open a file, auto-detecting compression from its magic bytes.
+///
+/// Matches the `kraken2` wrapper, which sniffs the gzip (`1f 8b`) / bzip2
+/// (`BZh`) magic and pipes input through `gzip -dc` / `bzip2 -dc`; those
+/// decode multi-member streams (concatenated gzip, bgzip), so the
+/// multi-member decoders are used here.
 fn open_possibly_compressed(filename: &str) -> io::Result<Box<dyn Read + Send>> {
-    let file = File::open(filename)?;
-    if filename.ends_with(".gz") {
-        Ok(Box::new(flate2::read::GzDecoder::new(file)))
-    } else if filename.ends_with(".bz2") {
-        Ok(Box::new(bzip2::read::BzDecoder::new(file)))
+    use std::io::BufRead;
+    let mut file = BufReader::new(File::open(filename)?);
+    let magic = file.fill_buf()?;
+    if magic.starts_with(&[0x1f, 0x8b]) {
+        Ok(Box::new(flate2::read::MultiGzDecoder::new(file)))
+    } else if magic.starts_with(b"BZh") {
+        Ok(Box::new(bzip2::read::MultiBzDecoder::new(file)))
     } else {
         Ok(Box::new(file))
     }
@@ -34,7 +252,7 @@ fn open_possibly_compressed(filename: &str) -> io::Result<Box<dyn Read + Send>> 
 
 impl BatchSequenceReader {
     /// Open a file for reading. If filename is None, reads from stdin.
-    /// Automatically decompresses `.gz` and `.bz2` files.
+    /// Automatically decompresses gzip and bzip2 files (detected by magic bytes).
     pub fn new(filename: Option<&str>) -> io::Result<Self> {
         let reader: Box<dyn Read + Send> = match filename {
             Some(f) => open_possibly_compressed(f)?,
@@ -42,13 +260,11 @@ impl BatchSequenceReader {
         };
 
         Ok(BatchSequenceReader {
-            reader: BufReader::new(reader),
+            kseq: KSeq::new(reader),
             seqs: Vec::new(),
             curr: 0,
             size: 0,
             file_format: SequenceFormat::AutoDetect,
-            peeked_line: None,
-            line_buf: String::new(),
         })
     }
 
@@ -65,13 +281,11 @@ impl BatchSequenceReader {
     /// ```
     pub fn from_reader<R: Read + Send + 'static>(reader: R) -> Self {
         BatchSequenceReader {
-            reader: BufReader::new(Box::new(reader)),
+            kseq: KSeq::new(Box::new(reader)),
             seqs: Vec::new(),
             curr: 0,
             size: 0,
             file_format: SequenceFormat::AutoDetect,
-            peeked_line: None,
-            line_buf: String::new(),
         }
     }
 
@@ -155,118 +369,29 @@ impl BatchSequenceReader {
     }
 
     /// Refill an existing `Sequence` from the stream, reusing its String
-    /// buffers. Returns false on EOF or read error. Hot path during classify.
+    /// buffers. Returns false when kseq_read() returns < 0 (end of file, or
+    /// -2 for a bad quality string — which, as in C++, ends the current
+    /// block; a later load continues after it). Port of `copy_from_kseq`.
     fn read_one_into(&mut self, out: &mut Sequence) -> bool {
-        out.header.clear();
-        out.comment.clear();
-        out.seq.clear();
-        out.quals.clear();
-
-        // Get the header line (starts with > or @). If we previously peeked
-        // a header line, swap it into line_buf so we can parse it without
-        // allocating.
-        if let Some(peeked) = self.peeked_line.take() {
-            self.line_buf = peeked;
+        if self.kseq.read() < 0 {
+            return false;
+        }
+        assign_bytes(&mut out.header, &self.kseq.name);
+        assign_bytes(&mut out.comment, &self.kseq.comment);
+        assign_bytes(&mut out.seq, &self.kseq.seq);
+        if !self.kseq.qual.is_empty() {
+            self.file_format = SequenceFormat::Fastq;
+            out.format = SequenceFormat::Fastq;
+            assign_bytes(&mut out.quals, &self.kseq.qual);
         } else {
-            loop {
-                self.line_buf.clear();
-                match self.reader.read_line(&mut self.line_buf) {
-                    Ok(0) => return false,
-                    Ok(_) => {
-                        trim_eol_in_place(&mut self.line_buf);
-                        if self.line_buf.starts_with('>') || self.line_buf.starts_with('@') {
-                            break;
-                        }
-                        // Skip blank / non-header lines before the first header
-                    }
-                    Err(_) => return false,
-                }
-            }
+            self.file_format = SequenceFormat::Fasta;
+            out.format = SequenceFormat::Fasta;
+            // C++ leaves the previous record's quals in a reused slot; they
+            // are never read for FASTA records. Clear for tidiness.
+            out.quals.clear();
         }
-
-        let is_fastq = self.line_buf.starts_with('@');
-        let format = if is_fastq {
-            SequenceFormat::Fastq
-        } else {
-            SequenceFormat::Fasta
-        };
-        self.file_format = format;
-        out.format = format;
-
-        // Parse header: first word is name, rest is comment.
-        // line_buf contains "@name comment..." or ">name comment..."
-        let content = &self.line_buf[1..];
-        match content.bytes().position(|b| b == b' ' || b == b'\t') {
-            Some(pos) => {
-                out.header.push_str(&content[..pos]);
-                out.comment.push_str(content[pos..].trim_start());
-            }
-            None => {
-                out.header.push_str(content);
-            }
-        }
-
-        // Read sequence lines
-        loop {
-            self.line_buf.clear();
-            match self.reader.read_line(&mut self.line_buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    trim_eol_in_place(&mut self.line_buf);
-                    let first = self.line_buf.as_bytes().first().copied();
-                    if first == Some(b'>') || first == Some(b'@') || first == Some(b'+') {
-                        if is_fastq && first == Some(b'+') {
-                            // FASTQ quality separator line
-                            break;
-                        }
-                        if first == Some(b'>') || first == Some(b'@') {
-                            // Next record's header — stash for the next call.
-                            // Move out of line_buf to avoid copy.
-                            let stash = std::mem::take(&mut self.line_buf);
-                            self.peeked_line = Some(stash);
-                            break;
-                        }
-                    }
-                    out.seq.push_str(&self.line_buf);
-                }
-                Err(_) => break,
-            }
-        }
-
-        // Read quality lines (FASTQ only)
-        if is_fastq {
-            while out.quals.len() < out.seq.len() {
-                self.line_buf.clear();
-                match self.reader.read_line(&mut self.line_buf) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        trim_eol_in_place(&mut self.line_buf);
-                        out.quals.push_str(&self.line_buf);
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-
         true
     }
-}
-
-/// Trim trailing CR/LF from a String in place — avoids the slice allocation
-/// that `trim_end_matches` would produce when the caller already needs to
-/// mutate the String.
-fn trim_eol_in_place(s: &mut String) {
-    let bytes = s.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 {
-        let b = bytes[end - 1];
-        if b == b'\n' || b == b'\r' {
-            end -= 1;
-        } else {
-            break;
-        }
-    }
-    s.truncate(end);
 }
 
 #[cfg(test)]

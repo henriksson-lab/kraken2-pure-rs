@@ -1,6 +1,6 @@
 [package]
 name = "kraken2-pure-rs"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Taxonomic sequence classification system — Rust port of Kraken 2"
 license = "MIT"

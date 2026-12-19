@@ -10,6 +10,24 @@ use crate::types::*;
 
 const LOCK_ZONES: usize = 256;
 
+/// Allocate `n` zeroed cells via the allocator's zeroed path (calloc: fresh,
+/// lazily-zeroed pages) instead of writing zeros cell by cell, which
+/// `vec![CompactHashCell { data: 0 }; n]` does for a non-primitive type.
+/// For a 16 GB table that is seconds of CPU before the file read even starts
+/// (C++ uses uninitialized `new CompactHashCell[capacity]`).
+const _: () = assert!(
+    std::mem::size_of::<CompactHashCell>() == std::mem::size_of::<u32>()
+        && std::mem::align_of::<CompactHashCell>() == std::mem::align_of::<u32>()
+);
+
+fn zeroed_cells(n: usize) -> Vec<CompactHashCell> {
+    let mut v = std::mem::ManuallyDrop::new(vec![0u32; n]);
+    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
+    // Safety: CompactHashCell is #[repr(C)] { data: u32 } — identical size,
+    // alignment and validity to u32 — so the allocation can be reused as is.
+    unsafe { Vec::from_raw_parts(ptr as *mut CompactHashCell, len, cap) }
+}
+
 /// Compact hash table — probabilistic key-value store with 32-bit cells.
 /// Exact port of C++ `CompactHashTable` from `compact_hash.h/cc`.
 ///
@@ -21,7 +39,13 @@ pub struct CompactHashTable {
     size: AtomicUsize,
     key_bits: usize,
     value_bits: usize,
+    /// Owned cell storage (empty when memory-mapped). Only accessed through
+    /// `cells`; kept here to own the allocation.
+    #[allow(dead_code)]
     table: Vec<CompactHashCell>,
+    /// Pointer to the `capacity` cells: into `table`'s heap buffer, or
+    /// directly into the memory mapping (as C++ does: no heap copy).
+    cells: *const CompactHashCell,
     zone_locks: Vec<Mutex<()>>,
     file_backed: bool,
     _mmap: Option<MMapFile>,
@@ -40,12 +64,15 @@ impl CompactHashTable {
 
         let zone_locks: Vec<Mutex<()>> = (0..LOCK_ZONES).map(|_| Mutex::new(())).collect();
 
+        let table = zeroed_cells(capacity);
+        let cells = table.as_ptr();
         CompactHashTable {
             capacity,
             size: AtomicUsize::new(0),
             key_bits,
             value_bits,
-            table: vec![CompactHashCell { data: 0 }; capacity],
+            table,
+            cells,
             zone_locks,
             file_backed: false,
             _mmap: None,
@@ -68,6 +95,12 @@ impl CompactHashTable {
         Self::from_file(filename, memory_mapping)
     }
 
+    /// The table's cells, from the owned buffer or the memory mapping.
+    #[inline(always)]
+    fn cells(&self) -> &[CompactHashCell] {
+        unsafe { std::slice::from_raw_parts(self.cells, self.capacity) }
+    }
+
     /// Load the entire table into a heap-allocated `Vec`. Used when
     /// memory-mapping is disabled — reads the 32-byte header then all
     /// `capacity * 4` cell bytes via a single `read_exact`.
@@ -84,18 +117,19 @@ impl CompactHashTable {
         file.read_exact(&mut buf8)?;
         let value_bits = usize::from_le_bytes(buf8);
 
-        let mut cell_bytes = vec![0u8; capacity * 4];
-        file.read_exact(&mut cell_bytes)?;
-
-        let table = unsafe {
-            let mut table = vec![CompactHashCell { data: 0 }; capacity];
-            std::ptr::copy_nonoverlapping(
-                cell_bytes.as_ptr(),
-                table.as_mut_ptr() as *mut u8,
-                cell_bytes.len(),
-            );
-            table
-        };
+        // Read straight into the table (as C++ does) to avoid a second
+        // capacity*4-byte buffer: peak memory is one copy of the table.
+        let mut table = zeroed_cells(capacity);
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    table.as_mut_ptr() as *mut u8,
+                    capacity * std::mem::size_of::<CompactHashCell>(),
+                )
+            };
+            file.read_exact(bytes)?;
+        }
+        let cells = table.as_ptr();
 
         Ok(CompactHashTable {
             capacity,
@@ -103,16 +137,16 @@ impl CompactHashTable {
             key_bits,
             value_bits,
             table,
+            cells,
             zone_locks: (0..LOCK_ZONES).map(|_| Mutex::new(())).collect(),
             file_backed: false,
             _mmap: None,
         })
     }
 
-    /// Load the table by memory-mapping the file (read-only). The mapping
-    /// is retained inside the returned table; cells are still copied into
-    /// an owned `Vec` so we can keep the rest of the API uniform with the
-    /// read-into-memory variant. Sets `file_backed = true` so mutating
+    /// Load the table by memory-mapping the file (read-only). As in C++,
+    /// cells are read directly from the mapping (no heap copy; pages are
+    /// faulted in on demand). Sets `file_backed = true` so mutating
     /// operations (`compare_and_set`) refuse to write.
     fn from_file_mmap(filename: &str) -> io::Result<Self> {
         let mmap = MMapFile::open_read_only(filename)?;
@@ -125,29 +159,25 @@ impl CompactHashTable {
 
         let cell_data = &data[32..];
         let expected_len = capacity * 4;
-        if cell_data.len() < expected_len {
+        // C++ requires an exact match (compact_hash.cc "Capacity mismatch").
+        if cell_data.len() != expected_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Capacity mismatch in hash table file",
             ));
         }
 
-        let table = unsafe {
-            let mut table = vec![CompactHashCell { data: 0 }; capacity];
-            std::ptr::copy_nonoverlapping(
-                cell_data.as_ptr(),
-                table.as_mut_ptr() as *mut u8,
-                expected_len,
-            );
-            table
-        };
+        // Offset 32 into a page-aligned mapping: 4-byte aligned for u32 cells.
+        let cells = cell_data.as_ptr() as *const CompactHashCell;
+        debug_assert_eq!(cells as usize % std::mem::align_of::<CompactHashCell>(), 0);
 
         Ok(CompactHashTable {
             capacity,
             size: AtomicUsize::new(size),
             key_bits,
             value_bits,
-            table,
+            table: Vec::new(),
+            cells,
             zone_locks: (0..LOCK_ZONES).map(|_| Mutex::new(())).collect(),
             file_backed: true,
             _mmap: Some(mmap),
@@ -171,8 +201,8 @@ impl CompactHashTable {
 
         let cell_bytes = unsafe {
             std::slice::from_raw_parts(
-                self.table.as_ptr() as *const u8,
-                self.table.len() * std::mem::size_of::<CompactHashCell>(),
+                self.cells as *const u8,
+                self.capacity * std::mem::size_of::<CompactHashCell>(),
             )
         };
         file.write_all(cell_bytes)?;
@@ -197,11 +227,11 @@ impl CompactHashTable {
         let mut step: usize = 0;
 
         loop {
-            if self.table[idx].value(self.value_bits) == 0 {
+            if self.cells()[idx].value(self.value_bits) == 0 {
                 break; // empty cell
             }
-            if self.table[idx].hashed_key(self.value_bits) == compacted_key {
-                return self.table[idx].value(self.value_bits);
+            if self.cells()[idx].hashed_key(self.value_bits) == compacted_key {
+                return self.cells()[idx].value(self.value_bits);
             }
             if step == 0 {
                 step = self.second_hash(hc);
@@ -224,10 +254,10 @@ impl CompactHashTable {
         let mut step: usize = 0;
 
         loop {
-            if self.table[idx].value(self.value_bits) == 0 {
+            if self.cells()[idx].value(self.value_bits) == 0 {
                 return None; // empty cell
             }
-            if self.table[idx].hashed_key(self.value_bits) == compacted_key {
+            if self.cells()[idx].hashed_key(self.value_bits) == compacted_key {
                 return Some(idx);
             }
             if step == 0 {
@@ -269,13 +299,13 @@ impl CompactHashTable {
             let zone = idx % LOCK_ZONES;
             let _lock = self.zone_locks[zone].lock();
 
-            let cell_value = self.table[idx].value(self.value_bits);
-            if cell_value == 0 || self.table[idx].hashed_key(self.value_bits) == compacted_key {
+            let cell_value = self.cells()[idx].value(self.value_bits);
+            if cell_value == 0 || self.cells()[idx].hashed_key(self.value_bits) == compacted_key {
                 // Found our slot
                 if *old_value == cell_value {
                     // Safety: we hold the zone lock, so no concurrent writes to this cell
                     unsafe {
-                        let cell_ptr = self.table.as_ptr().add(idx) as *mut CompactHashCell;
+                        let cell_ptr = self.cells.add(idx) as *mut CompactHashCell;
                         (*cell_ptr).populate(
                             compacted_key,
                             new_value,
@@ -326,10 +356,10 @@ impl CompactHashTable {
         let zone = idx % LOCK_ZONES;
         let _lock = self.zone_locks[zone].lock();
 
-        let cell_value = self.table[idx].value(self.value_bits);
+        let cell_value = self.cells()[idx].value(self.value_bits);
         if *old_value == cell_value {
             unsafe {
-                let cell_ptr = self.table.as_ptr().add(idx) as *mut CompactHashCell;
+                let cell_ptr = self.cells.add(idx) as *mut CompactHashCell;
                 (*cell_ptr).populate(compacted_key, new_value, self.key_bits, self.value_bits);
             }
             if *old_value == 0 {
@@ -349,7 +379,7 @@ impl CompactHashTable {
     pub fn get_value_counts(&self) -> TaxonCounts {
         let mut counts = TaxonCounts::new();
         for i in 0..self.capacity {
-            let val = self.table[i].value(self.value_bits) as u64;
+            let val = self.cells()[i].value(self.value_bits) as u64;
             if val != 0 {
                 *counts.entry(val).or_insert(0) += 1;
             }

@@ -32,14 +32,20 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Classify sequences against a Kraken 2 database
+    ///
+    /// Mirrors the `kraken2` Perl wrapper: `--db` may be a name looked up in
+    /// `$KRAKEN2_DB_PATH` (default from `$KRAKEN2_DEFAULT_DB`), `--threads`
+    /// defaults to `$KRAKEN2_NUM_THREADS` (else 1), and unique prefixes of
+    /// long options are accepted (Getopt::Long).
+    #[command(infer_long_args = true)]
     Classify {
-        /// Database directory
+        /// Name or path of Kraken 2 DB (default: $KRAKEN2_DEFAULT_DB)
         #[arg(long, short = 'd')]
-        db: String,
+        db: Option<String>,
 
-        /// Number of threads
-        #[arg(long, short = 'p', default_value = "1")]
-        threads: usize,
+        /// Number of threads (default: $KRAKEN2_NUM_THREADS, else 1)
+        #[arg(long, short = 'p')]
+        threads: Option<usize>,
 
         /// Quick mode (use first hit group)
         #[arg(long)]
@@ -100,6 +106,18 @@ enum Commands {
         /// Minimum base quality score (FASTQ)
         #[arg(long, short = 'Q', default_value = "0")]
         minimum_base_quality: u8,
+
+        /// Input files are compressed with gzip (also auto-detected)
+        #[arg(long)]
+        gzip_compressed: bool,
+
+        /// Input files are compressed with bzip2 (also auto-detected)
+        #[arg(long)]
+        bzip2_compressed: bool,
+
+        /// Accepted for compatibility with the kraken2 wrapper (no effect there either)
+        #[arg(long)]
+        only_classified_output: bool,
 
         /// Run as daemon (persistent database, reads commands from stdin)
         #[arg(long, short = 'D')]
@@ -319,6 +337,78 @@ fn push_flag(args: &mut Vec<String>, flag: &str) {
 fn push_option<T: ToString>(args: &mut Vec<String>, flag: &str, value: T) {
     args.push(flag.to_string());
     args.push(value.to_string());
+}
+
+/// `kraken2` wrapper: `$threads = $ENV{"KRAKEN2_NUM_THREADS"} || 1`.
+fn wrapper_default_threads() -> usize {
+    std::env::var("KRAKEN2_NUM_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n != 0)
+        .unwrap_or(1)
+}
+
+/// Port of `kraken2lib::find_db`: resolve a DB name or path. Returns the
+/// wrapper's `die` message (newline-terminated) on failure.
+fn wrapper_find_db(supplied: Option<String>) -> Result<String, String> {
+    let supplied = match supplied {
+        Some(s) => s,
+        None => std::env::var("KRAKEN2_DEFAULT_DB").map_err(|_| {
+            "Must specify DB with either --db or $KRAKEN2_DEFAULT_DB\n".to_string()
+        })?,
+    };
+    let db_path_env = std::env::var("KRAKEN2_DB_PATH").ok();
+    let db_prefix = if supplied.contains('/') {
+        supplied
+    } else {
+        let dirs: Vec<String> = match &db_path_env {
+            Some(p) => {
+                // Perl: s/^:/.:/; s/:$/:./; s/::/:.:/ (first occurrence only)
+                let mut p = p.clone();
+                if p.starts_with(':') {
+                    p.replace_range(0..1, ".:");
+                }
+                if p.ends_with(':') {
+                    let n = p.len();
+                    p.replace_range(n - 1..n, ":.");
+                }
+                if let Some(i) = p.find("::") {
+                    p.replace_range(i..i + 2, ":.:");
+                }
+                // Perl split drops trailing empty fields
+                let mut v: Vec<String> = p.split(':').map(str::to_string).collect();
+                while v.last().is_some_and(|s| s.is_empty()) {
+                    v.pop();
+                }
+                v
+            }
+            None => vec![".".to_string()],
+        };
+        match dirs
+            .iter()
+            .map(|d| format!("{d}/{supplied}"))
+            .find(|c| std::path::Path::new(c).is_dir())
+        {
+            Some(c) => c,
+            None => {
+                let printed = match &db_path_env {
+                    Some(p) => format!("\"{p}\""),
+                    None => "undefined".to_string(),
+                };
+                return Err(format!(
+                    "unable to find {supplied} in $KRAKEN2_DB_PATH ({printed})\n"
+                ));
+            }
+        }
+    };
+    for f in ["taxo.k2d", "hash.k2d", "opts.k2d"] {
+        if !std::path::Path::new(&format!("{db_prefix}/{f}")).exists() {
+            return Err(format!(
+                "database (\"{db_prefix}\") does not contain necessary file {f}\n"
+            ));
+        }
+    }
+    Ok(db_prefix)
 }
 
 /// Build the legacy positional/short-flag argv expected by `classify::classify_main`
@@ -548,9 +638,56 @@ where
             memory_mapping,
             use_names,
             minimum_base_quality,
+            gzip_compressed,
+            bzip2_compressed,
+            only_classified_output: _,
             daemon,
             input,
         } => {
+            // Argument checks of the kraken2 wrapper, in its order.
+            let threads = threads.unwrap_or_else(wrapper_default_threads);
+            if input.is_empty() && !daemon {
+                eprintln!("Need to specify input filenames!");
+                return 64;
+            }
+            let db = match wrapper_find_db(db) {
+                Ok(db) => db,
+                Err(msg) => {
+                    eprint!("kraken2: {msg}");
+                    return 255;
+                }
+            };
+            let wrapper_checks = || -> Result<(), String> {
+                for f in ["taxo.k2d", "hash.k2d", "opts.k2d"] {
+                    let file = format!("{db}/{f}");
+                    if !std::path::Path::new(&file).exists() {
+                        return Err(format!("{file} does not exist!\n"));
+                    }
+                }
+                if paired && (input.len() % 2 != 0 || input.is_empty()) {
+                    return Err("--paired requires positive and even number filenames\n".into());
+                }
+                if gzip_compressed && bzip2_compressed {
+                    return Err("can't use both gzip and bzip2 compression flags\n".into());
+                }
+                if confidence < 0.0 {
+                    return Err("confidence threshold must be nonnegative\n".into());
+                }
+                if confidence > 1.0 {
+                    return Err("confidence threshold must be no greater than 1\n".into());
+                }
+                if minimum_hit_groups < 0 {
+                    return Err("minimum number of hit groups must be nonnegative\n".into());
+                }
+                Ok(())
+            };
+            if let Err(msg) = wrapper_checks() {
+                eprint!("kraken2: {msg}");
+                return 255;
+            }
+            // Compressed input (gzip/bzip2, incl. multi-member) is detected
+            // per file by magic bytes in seq.rs, so the compression flags need
+            // no further handling.
             let args = classify_args(
                 db,
                 threads,
@@ -849,6 +986,31 @@ mod tests {
             } => assert_eq!(minimum_hit_groups, 2),
             _ => panic!("expected classify command"),
         }
+    }
+
+    /// `--db` is optional (wrapper falls back to $KRAKEN2_DEFAULT_DB) and
+    /// `--threads` has no hard default (wrapper uses $KRAKEN2_NUM_THREADS).
+    #[test]
+    fn test_classify_cli_wrapper_style_options() {
+        let cli = Cli::try_parse_from(["kraken2", "classify", "--conf", "0.5", "reads.fq"]).unwrap();
+        match cli.command {
+            Commands::Classify { db, threads, confidence, .. } => {
+                assert!(db.is_none());
+                assert!(threads.is_none());
+                assert_eq!(confidence, 0.5);
+            }
+            _ => panic!("expected classify command"),
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mydb");
+        std::fs::create_dir(&db).unwrap();
+        for f in ["taxo.k2d", "hash.k2d", "opts.k2d"] {
+            std::fs::write(db.join(f), b"").unwrap();
+        }
+        let p = db.display().to_string();
+        assert_eq!(wrapper_find_db(Some(p.clone())).unwrap(), p);
+        let err = wrapper_find_db(Some("no_such_db_xyz".into())).unwrap_err();
+        assert!(err.starts_with("unable to find no_such_db_xyz in $KRAKEN2_DB_PATH"));
     }
 
     /// Spot-check that `build_db_args` forwards the optional `-F`, `-X`, and `-M`

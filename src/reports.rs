@@ -100,10 +100,12 @@ fn mpa_report_dfs(
         let mut children: Vec<u64> = (0..node.child_count)
             .map(|i| node.first_child + i)
             .collect();
-        children.sort_by(|a, b| {
+        // libstdc++ std::sort (unstable) with the C++ comparator, so tied
+        // siblings come out in the same order as in C++.
+        crate::utilities::cxx_std_sort(&mut children, |a, b| {
             let ca = clade_counts.get(a).copied().unwrap_or(0);
             let cb = clade_counts.get(b).copied().unwrap_or(0);
-            cb.cmp(&ca)
+            ca > cb
         });
         for child in children {
             mpa_report_dfs(
@@ -244,21 +246,16 @@ fn kraken_report_dfs(
         let mut children: Vec<u64> = (0..node.child_count)
             .map(|i| node.first_child + i)
             .collect();
-        children.sort_by(|a, b| {
-            let has_a = clade_counters.contains_key(a);
-            let has_b = clade_counters.contains_key(b);
-            if !has_a && !has_b {
-                return std::cmp::Ordering::Equal;
-            }
-            if !has_a {
-                return std::cmp::Ordering::Greater;
-            }
-            if !has_b {
-                return std::cmp::Ordering::Less;
-            }
-            let ca = clade_counters[a].read_count();
-            let cb = clade_counters[b].read_count();
-            cb.cmp(&ca)
+        // libstdc++ std::sort (unstable) with the C++ comparator, so tied
+        // siblings come out in the same order as in C++.
+        crate::utilities::cxx_std_sort(&mut children, |a, b| {
+            let Some(ca) = clade_counters.get(a) else {
+                return false;
+            };
+            let Some(cb) = clade_counters.get(b) else {
+                return true;
+            };
+            ca.read_count() > cb.read_count()
         });
         for child in children {
             kraken_report_dfs(

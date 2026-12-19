@@ -150,11 +150,14 @@ pub struct ClassificationStats {
 /// derives `opts.use_translated_search` from the index header and builds the
 /// taxonomy's external-to-internal id map. Port of C++ `load_index()`.
 fn load_index(opts: &mut Options) -> io::Result<IndexData> {
+    // C++ load_index(): `cerr << "Loading database information...";`
+    eprint!("Loading database information...");
     let idx_opts = IndexOptions::read_from_file(&opts.options_filename)?;
     opts.use_translated_search = !idx_opts.dna_db;
     let mut taxonomy = Taxonomy::from_file(&opts.taxonomy_filename, opts.use_memory_mapping)?;
     taxonomy.generate_external_to_internal_id_map();
     let hash = CompactHashTable::from_file(&opts.index_filename, opts.use_memory_mapping)?;
+    eprintln!(" done.");
     Ok((idx_opts, taxonomy, hash))
 }
 
@@ -715,7 +718,9 @@ fn append_hitlist_entry(
             let ext_code = taxonomy.node(code).external_id;
             let _ = write!(result, "{}:{}", ext_code, count);
         }
-        if with_trailing_space {
+        // C++ (classify.cc AddHitlistString) emits "A:n " with a trailing
+        // space even for the final entry; only "taxid:n" drops it.
+        if with_trailing_space || code == AMBIGUOUS_SPAN_TAXON {
             result.push(' ');
         }
     } else {
@@ -744,13 +749,24 @@ fn trim_pair_info(id: &str) -> &str {
 
 /// Mask low-quality bases in a FASTQ sequence.
 fn mask_low_quality_bases(seq: &mut Sequence, min_quality: u8) {
-    if seq.format != SequenceFormat::Fastq || seq.quals.is_empty() {
+    if seq.format != SequenceFormat::Fastq {
         return;
+    }
+    if seq.seq.len() != seq.quals.len() {
+        // C++: errx(EX_DATAERR, ...)
+        eprintln!(
+            "classify: {}: Sequence length ({}) != Quality string length ({})",
+            seq.header,
+            seq.seq.len() as i32,
+            seq.quals.len() as i32
+        );
+        std::process::exit(65);
     }
     let mut seq_bytes = std::mem::take(&mut seq.seq).into_bytes();
     let qual_bytes = seq.quals.as_bytes();
-    for i in 0..seq_bytes.len().min(qual_bytes.len()) {
-        if qual_bytes[i].wrapping_sub(b'!') < min_quality {
+    for i in 0..seq_bytes.len() {
+        // C++: `(dna.quals[i] - '!') < minimum_quality_score` on signed char/int
+        if (qual_bytes[i] as i8 as i32) - (b'!' as i32) < min_quality as i32 {
             seq_bytes[i] = b'x';
         }
     }
@@ -1239,10 +1255,12 @@ fn process_files(
                                 if q.peek().map(|b| b.block_id) == Some(*next_out) {
                                     let blk = q.pop().unwrap();
                                     *next_out += 1;
+                                    // Take the output lock before releasing the queue (as C++
+                                    // takes output_lock inside the output_queue critical section),
+                                    // so block k+1 cannot be written before block k.
+                                    let mut state = output_state.lock();
                                     drop(q);
                                     drop(next_out);
-
-                                    let mut state = output_state.lock();
                                     let (ko, co1, co2, uo1, uo2, st, tc) = &mut *state;
                                     st.total_sequences += blk.local_stats.total_sequences;
                                     st.total_bases += blk.local_stats.total_bases;
@@ -1378,10 +1396,12 @@ fn process_files(
                                 if q.peek().map(|b| b.block_id) == Some(*next_out) {
                                     let blk = q.pop().unwrap();
                                     *next_out += 1;
+                                    // Take the output lock before releasing the queue (as C++
+                                    // takes output_lock inside the output_queue critical section),
+                                    // so block k+1 cannot be written before block k.
+                                    let mut state = output_state.lock();
                                     drop(q);
                                     drop(next_out);
-
-                                    let mut state = output_state.lock();
                                     let (ko, co1, co2, uo1, uo2, st, tc) = &mut *state;
                                     st.total_sequences += blk.local_stats.total_sequences;
                                     st.total_bases += blk.local_stats.total_bases;
@@ -1506,10 +1526,12 @@ fn process_files(
                                 if q.peek().map(|b| b.block_id) == Some(*next_out) {
                                     let blk = q.pop().unwrap();
                                     *next_out += 1;
+                                    // Take the output lock before releasing the queue (as C++
+                                    // takes output_lock inside the output_queue critical section),
+                                    // so block k+1 cannot be written before block k.
+                                    let mut state = output_state.lock();
                                     drop(q);
                                     drop(next_out);
-
-                                    let mut state = output_state.lock();
                                     let (ko, co1, co2, uo1, uo2, st, tc) = &mut *state;
                                     st.total_sequences += blk.local_stats.total_sequences;
                                     st.total_bases += blk.local_stats.total_bases;
@@ -1548,6 +1570,7 @@ fn process_files(
         let mut reader2 = BatchSequenceReader::new(filename2)?;
 
         while reader1.load_batch(10000) {
+            let mut block_counters = TaxonCounters::new();
             reader2.load_batch(10000);
             loop {
                 let seq1 = reader1.next_sequence().cloned();
@@ -1571,7 +1594,7 @@ fn process_files(
                             &mut taxa,
                             &mut hit_counts,
                             &mut tx_frames,
-                            taxon_counters,
+                            &mut block_counters,
                             &mut output_buf,
                         );
                         process_output(
@@ -1591,11 +1614,17 @@ fn process_files(
                     _ => break,
                 }
             }
+            // C++ classifies into per-block thread_taxon_counters and merges
+            // them into the total; HLL sparse/dense state depends on this.
+            for (taxid, counter) in block_counters {
+                taxon_counters.entry(taxid).or_default().merge(&counter);
+            }
         }
     } else if classify_opts.paired_end_processing && classify_opts.single_file_pairs {
         let mut reader = BatchSequenceReader::new(filename1)?;
 
         while reader.load_batch(20000) {
+            let mut block_counters = TaxonCounters::new();
             loop {
                 let seq1 = reader.next_sequence().cloned();
                 let seq2 = reader.next_sequence().cloned();
@@ -1618,7 +1647,7 @@ fn process_files(
                             &mut taxa,
                             &mut hit_counts,
                             &mut tx_frames,
-                            taxon_counters,
+                            &mut block_counters,
                             &mut output_buf,
                         );
                         process_output(
@@ -1638,11 +1667,17 @@ fn process_files(
                     _ => break,
                 }
             }
+            // C++ classifies into per-block thread_taxon_counters and merges
+            // them into the total; HLL sparse/dense state depends on this.
+            for (taxid, counter) in block_counters {
+                taxon_counters.entry(taxid).or_default().merge(&counter);
+            }
         }
     } else {
         let mut reader = BatchSequenceReader::new(filename1)?;
 
         while reader.load_block(3 * 1024 * 1024) {
+            let mut block_counters = TaxonCounters::new();
             while let Some(seq) = reader.next_sequence() {
                 let mut seq = seq.clone();
                 stats.total_sequences += 1;
@@ -1663,7 +1698,7 @@ fn process_files(
                     &mut taxa,
                     &mut hit_counts,
                     &mut tx_frames,
-                    taxon_counters,
+                    &mut block_counters,
                     &mut output_buf,
                 );
                 process_output(
@@ -1680,13 +1715,23 @@ fn process_files(
                     stats,
                 )?;
             }
+            // C++ classifies into per-block thread_taxon_counters and merges
+            // them into the total; HLL sparse/dense state depends on this.
+            for (taxid, counter) in block_counters {
+                taxon_counters.entry(taxid).or_default().merge(&counter);
+            }
         }
     }
 
     Ok(())
 }
 
+/// Private sentinel for `classify_with_index_data`'s `kraken_output`:
+/// write per-read output to stdout (C++ default when `-O` is not given).
+const KRAKEN_OUTPUT_STDOUT: &str = "\0<stdout>";
+
 /// Run the full classification pipeline on input files.
+
 fn classify_with_index_data(
     input_files: &[String],
     hash: &CompactHashTable,
@@ -1705,8 +1750,20 @@ fn classify_with_index_data(
     }
 
     // Open output streams
-    let mut kraken_out: Option<BufWriter<File>> = kraken_output
-        .map(|f| BufWriter::new(File::create(f).expect("Failed to open kraken output")));
+    let mut kraken_out: Option<BufWriter<File>> = match kraken_output {
+        // C++ default (classify.cc: `kraken_output = &std::cout`): write to
+        // the process's stdout. Duplicate fd 1 instead of opening
+        // /dev/stdout so `>>` redirects are not truncated.
+        Some(KRAKEN_OUTPUT_STDOUT) => {
+            use std::os::fd::AsFd;
+            let fd = io::stdout().as_fd().try_clone_to_owned()?;
+            Some(BufWriter::new(File::from(fd)))
+        }
+        Some(f) => Some(BufWriter::new(
+            File::create(f).expect("Failed to open kraken output"),
+        )),
+        None => None,
+    };
     let (mut classified_out1, mut classified_out2) =
         open_sequence_output_streams(classified_output, classify_opts.paired_end_processing)?;
     let (mut unclassified_out1, mut unclassified_out2) =
@@ -1841,7 +1898,9 @@ fn classify(opts: &Options, index_data: &mut IndexData) -> io::Result<()> {
         taxonomy,
         idx_opts,
         &classify_opts,
-        if opts.kraken_output_filename.is_empty() || opts.kraken_output_filename == "-" {
+        if opts.kraken_output_filename.is_empty() {
+            Some(KRAKEN_OUTPUT_STDOUT)
+        } else if opts.kraken_output_filename == "-" {
             None
         } else {
             Some(opts.kraken_output_filename.as_str())
@@ -1863,7 +1922,7 @@ fn classify(opts: &Options, index_data: &mut IndexData) -> io::Result<()> {
         },
     )?;
     let end = started.elapsed();
-    eprintln!("{}", report_stats(start, end, &stats));
+    eprint!("{}", report_stats(start, end, &stats));
     Ok(())
 }
 

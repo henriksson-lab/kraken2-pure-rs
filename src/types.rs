@@ -55,15 +55,26 @@ impl IndexOptions {
     }
 
     /// Read IndexOptions from a binary file (pure Rust, no FFI).
+    ///
+    /// Matches C++ `classify.cc` (`IndexOptions idx_opts = {0};` followed by
+    /// `read(..., opts_filesize)`): the struct is zero-initialized and filled
+    /// with however many bytes the file holds. Databases built by older Kraken 2
+    /// versions have shorter opts.k2d files (e.g. 56 bytes, lacking
+    /// `db_version`/`db_type`); the missing trailing fields stay zero. Bytes
+    /// beyond `size_of::<Self>()` are ignored (C++ would overrun the struct).
     pub fn read_from_file(filename: &str) -> std::io::Result<Self> {
-        use std::fs::File;
-        use std::io::Read;
-        let mut file = File::open(filename)?;
+        let data = std::fs::read(filename)?;
         let mut opts = Self::new();
         let size = std::mem::size_of::<Self>();
+        let n = data.len().min(size);
         let buf =
             unsafe { std::slice::from_raw_parts_mut(&mut opts as *mut Self as *mut u8, size) };
-        file.read_exact(buf)?;
+        buf[..n].copy_from_slice(&data[..n]);
+        // `dna_db` is a Rust `bool`: any byte other than 0/1 would be UB.
+        // C++ treats any nonzero byte as true, so normalize.
+        if n > 32 {
+            buf[32] = (data[32] != 0) as u8;
+        }
         Ok(opts)
     }
 
@@ -236,6 +247,35 @@ mod tests {
         assert_eq!(loaded.toggle_mask, DEFAULT_TOGGLE_MASK);
         assert!(loaded.dna_db);
         assert_eq!(loaded.revcom_version, CURRENT_REVCOM_VERSION);
+    }
+
+    #[test]
+    fn test_index_options_short_legacy_file() {
+        // Older Kraken 2 databases (e.g. 2019 GTDB r89) ship a 56-byte opts.k2d.
+        // C++ reads only file-size bytes into a zeroed struct; we must too.
+        let mut opts = IndexOptions::new();
+        opts.k = 35;
+        opts.l = 31;
+        opts.toggle_mask = DEFAULT_TOGGLE_MASK;
+        opts.dna_db = true;
+        opts.revcom_version = 1;
+        opts.db_version = 7;
+        opts.db_type = 9;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        opts.write_to_file(path).unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes.truncate(56);
+        std::fs::write(path, &bytes).unwrap();
+
+        let loaded = IndexOptions::read_from_file(path).unwrap();
+        assert_eq!(loaded.k, 35);
+        assert_eq!(loaded.l, 31);
+        assert_eq!(loaded.toggle_mask, DEFAULT_TOGGLE_MASK);
+        assert!(loaded.dna_db);
+        assert_eq!(loaded.revcom_version, 1);
+        assert_eq!(loaded.db_version, 7);
+        assert_eq!(loaded.db_type, 0); // beyond file end: zero, as in C++
     }
 
     #[test]
