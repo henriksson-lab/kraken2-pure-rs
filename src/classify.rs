@@ -1726,6 +1726,22 @@ fn process_files(
     Ok(())
 }
 
+/// A `File` writing to a duplicate of the process's stdout (fd 1 / the
+/// stdout handle). Duplicating, rather than opening `/dev/stdout`, keeps
+/// `>>` redirects from being truncated.
+fn stdout_as_file() -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        Ok(File::from(io::stdout().as_fd().try_clone_to_owned()?))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        Ok(File::from(io::stdout().as_handle().try_clone_to_owned()?))
+    }
+}
+
 /// Private sentinel for `classify_with_index_data`'s `kraken_output`:
 /// write per-read output to stdout (C++ default when `-O` is not given).
 const KRAKEN_OUTPUT_STDOUT: &str = "\0<stdout>";
@@ -1754,11 +1770,7 @@ fn classify_with_index_data(
         // C++ default (classify.cc: `kraken_output = &std::cout`): write to
         // the process's stdout. Duplicate fd 1 instead of opening
         // /dev/stdout so `>>` redirects are not truncated.
-        Some(KRAKEN_OUTPUT_STDOUT) => {
-            use std::os::fd::AsFd;
-            let fd = io::stdout().as_fd().try_clone_to_owned()?;
-            Some(BufWriter::new(File::from(fd)))
-        }
+        Some(KRAKEN_OUTPUT_STDOUT) => Some(BufWriter::new(stdout_as_file()?)),
         Some(f) => Some(BufWriter::new(
             File::create(f).expect("Failed to open kraken output"),
         )),
