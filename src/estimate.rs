@@ -1,6 +1,6 @@
+use parking_lot::Mutex;
 use std::collections::HashSet;
-use std::io;
-use std::sync::Mutex;
+use std::io::{self, Write};
 
 use rayon::prelude::*;
 
@@ -53,10 +53,11 @@ impl Default for EstimateOptions {
 /// Errors with `InvalidInput` for missing/illegal values; `-h`/`-?` returns the
 /// usage text as an `InvalidInput` error.
 pub fn parse_command_line(args: &[String], opts: &mut EstimateOptions) -> io::Result<()> {
+    let args = crate::utilities::expand_options(args, "pBnklST", &[])?;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
-            "-h" | "-?" => return Err(io::Error::new(io::ErrorKind::InvalidInput, usage(0))),
+            "-h" | "-?" => return Err(crate::cli::help_requested(usage(0))),
             "-p" => {
                 i += 1;
                 let sig = args
@@ -145,16 +146,25 @@ pub fn parse_command_line(args: &[String], opts: &mut EstimateOptions) -> io::Re
                 opts.spaced_seed_mask = args
                     .get(i)
                     .and_then(|s| u64::from_str_radix(s, 2).ok())
-                    .unwrap_or(DEFAULT_SPACED_SEED_MASK);
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "invalid binary mask")
+                    })?;
             }
             "-T" => {
                 i += 1;
                 opts.toggle_mask = args
                     .get(i)
                     .and_then(|s| u64::from_str_radix(s, 2).ok())
-                    .unwrap_or(DEFAULT_TOGGLE_MASK);
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "invalid binary mask")
+                    })?;
             }
-            _ => {}
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown option: {other}"),
+                ))
+            }
         }
         i += 1;
     }
@@ -181,7 +191,7 @@ pub fn parse_command_line(args: &[String], opts: &mut EstimateOptions) -> io::Re
             "k cannot be less than l",
         ));
     }
-    Ok(())
+    validate_estimate(opts)
 }
 
 /// Return the human-readable usage text for `estimate_capacity`.
@@ -212,11 +222,35 @@ pub fn usage(_exit_code: i32) -> String {
 /// `sets` selected by the low `log2(RANGE_SECTIONS)` bits of the hash, but only
 /// when that bucket index is `< opts.n` (the range-partitioning sample size).
 /// Protein sequences are terminated with `*` if they aren't already.
-pub fn process_sequence(seq: &str, opts: &EstimateOptions, sets: &mut [HashSet<u64>]) {
+/// Non-ASCII input, invalid dimensions or an undersized bucket array return an error before
+/// the supplied sets are modified.
+pub fn process_sequence(
+    seq: &str,
+    opts: &EstimateOptions,
+    sets: &mut [HashSet<u64>],
+) -> io::Result<()> {
+    validate_estimate(opts)?;
+    if !seq.is_ascii() || seq.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sequence must be ASCII without NUL bytes",
+        ));
+    }
+    if sets.len() < opts.n {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not enough estimate buckets",
+        ));
+    }
+    process_validated_sequence(seq, opts, sets);
+    Ok(())
+}
+
+fn process_validated_sequence(seq: &str, opts: &EstimateOptions, sets: &mut [HashSet<u64>]) {
     let mut seq_str = seq.to_string();
 
     // Add terminator for protein sequences if not already there
-    if opts.input_is_protein && !seq_str.ends_with('*') {
+    if opts.input_is_protein && !seq_str.is_empty() && !seq_str.ends_with('*') {
         seq_str.push('*');
     }
 
@@ -251,12 +285,18 @@ pub fn process_sequence(seq: &str, opts: &EstimateOptions, sets: &mut [HashSet<u
 /// per-worker sets are merged at the end. The returned capacity estimate
 /// extrapolates the observed distinct count by `RANGE_SECTIONS / opts.n`
 /// (with `+1` to guarantee a non-zero result), matching the C++
-/// `ProcessSequences` formula.
+/// `ProcessSequences` formula. Empty input returns zero.
 pub fn process_sequences(opts: &EstimateOptions) -> io::Result<usize> {
+    validate_estimate(opts)?;
     let threads = opts.threads.max(1);
     let n = opts.n;
     let block_size = opts.block_size;
-    let reader = Mutex::new(BatchSequenceReader::new(None)?);
+    let mut reader = BatchSequenceReader::new(None)?;
+    if !reader.load_batch(1) {
+        reader.finish()?;
+        return Ok(0);
+    }
+    let reader = Mutex::new(reader);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -270,10 +310,10 @@ pub fn process_sequences(opts: &EstimateOptions) -> io::Result<usize> {
                 let mut sets: Vec<HashSet<u64>> = (0..n).map(|_| HashSet::new()).collect();
                 loop {
                     let seq_str: Option<String> = {
-                        let mut r = reader.lock().unwrap();
+                        let mut r = reader.lock();
                         let mut got = r.next_sequence().map(|s| s.seq.clone());
                         while got.is_none() {
-                            if !r.load_block(block_size) {
+                            if !r.load_input_block(block_size) {
                                 break;
                             }
                             got = r.next_sequence().map(|s| s.seq.clone());
@@ -281,7 +321,7 @@ pub fn process_sequences(opts: &EstimateOptions) -> io::Result<usize> {
                         got
                     };
                     match seq_str {
-                        Some(s) => process_sequence(&s, opts, &mut sets),
+                        Some(s) => process_validated_sequence(&s, opts, &mut sets),
                         None => break,
                     }
                 }
@@ -290,6 +330,7 @@ pub fn process_sequences(opts: &EstimateOptions) -> io::Result<usize> {
             .collect()
     });
 
+    reader.into_inner().finish()?;
     let mut iter = vector_of_sets.into_iter();
     let mut sets = iter
         .next()
@@ -300,12 +341,7 @@ pub fn process_sequences(opts: &EstimateOptions) -> io::Result<usize> {
         }
     }
 
-    let mut sum_set_sizes = 0usize;
-    for s in &sets {
-        sum_set_sizes += s.len();
-    }
-    sum_set_sizes += 1;
-    Ok((sum_set_sizes as f64 * RANGE_SECTIONS as f64 / opts.n as f64) as usize)
+    extrapolate(&sets)
 }
 
 /// Entry point used by the `estimate_capacity` CLI shim.
@@ -318,6 +354,17 @@ pub fn estimate_capacity_main(args: &[String]) -> io::Result<usize> {
     process_sequences(&opts)
 }
 
+/// Write a capacity estimate only when stdin contains sequences.
+pub fn run_estimate_cli(args: &[String]) -> io::Result<()> {
+    let capacity = estimate_capacity_main(args)?;
+    if capacity != 0 {
+        let mut out = io::stdout().lock();
+        writeln!(out, "{capacity}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 /// Estimate the number of distinct minimizers in the input (from stdin).
 ///
 /// Single-threaded library variant of [`process_sequences`]: streams FASTA/FASTQ
@@ -325,17 +372,7 @@ pub fn estimate_capacity_main(args: &[String]) -> io::Result<usize> {
 /// `opts.n` range-partitioned `HashSet`s, then extrapolates the sample by
 /// `RANGE_SECTIONS / opts.n`. Returns the estimated capacity.
 pub fn estimate_capacity(opts: &EstimateOptions) -> io::Result<usize> {
-    let mut reader = BatchSequenceReader::new(None)?;
-    let mut sets: Vec<HashSet<u64>> = (0..opts.n).map(|_| HashSet::new()).collect();
-
-    while reader.load_block(opts.block_size) {
-        while let Some(seq) = reader.next_sequence() {
-            process_sequence(&seq.seq, opts, &mut sets);
-        }
-    }
-
-    let sum_set_sizes: usize = sets.iter().map(|s| s.len()).sum::<usize>() + 1;
-    Ok(sum_set_sizes * RANGE_SECTIONS / opts.n)
+    estimate_inputs(std::iter::once(None), opts)
 }
 
 /// Estimate capacity from a list of files (instead of stdin).
@@ -348,24 +385,87 @@ pub fn estimate_capacity_from_files(
     filenames: &[String],
     opts: &EstimateOptions,
 ) -> io::Result<usize> {
-    let mut sets: Vec<HashSet<u64>> = (0..opts.n).map(|_| HashSet::new()).collect();
+    estimate_inputs(filenames.iter().map(|name| Some(name.as_str())), opts)
+}
 
-    for filename in filenames {
-        let mut reader = BatchSequenceReader::new(Some(filename))?;
-        while reader.load_block(opts.block_size) {
+fn estimate_inputs<'a>(
+    inputs: impl Iterator<Item = Option<&'a str>>,
+    opts: &EstimateOptions,
+) -> io::Result<usize> {
+    validate_estimate(opts)?;
+    let mut sets: Vec<HashSet<u64>> = (0..opts.n).map(|_| HashSet::new()).collect();
+    let mut saw_record = false;
+    for input in inputs {
+        let mut reader = BatchSequenceReader::new(input)?;
+        while reader.load_input_block(opts.block_size) {
             while let Some(seq) = reader.next_sequence() {
-                process_sequence(&seq.seq, opts, &mut sets);
+                saw_record = true;
+                process_validated_sequence(&seq.seq, opts, &mut sets);
             }
         }
+        reader.finish()?;
     }
+    if !saw_record {
+        return Ok(0);
+    }
+    extrapolate(&sets)
+}
 
-    let sum_set_sizes: usize = sets.iter().map(|s| s.len()).sum::<usize>() + 1;
-    Ok(sum_set_sizes * RANGE_SECTIONS / opts.n)
+fn extrapolate(sets: &[HashSet<u64>]) -> io::Result<usize> {
+    let count = 1 + sets.iter().map(|s| s.len() as u128).sum::<u128>();
+    usize::try_from(count * RANGE_SECTIONS as u128 / sets.len() as u128).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "estimated capacity exceeds host limits",
+        )
+    })
+}
+
+fn validate_estimate(opts: &EstimateOptions) -> io::Result<()> {
+    crate::minimizer::validate_lengths(opts.k, opts.l, !opts.input_is_protein)?;
+    if opts.block_size == 0 || !(1..=rayon::max_num_threads()).contains(&opts.threads) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "block size must be positive and thread count must be within Rayon limits",
+        ));
+    }
+    let n = opts.n;
+    if !(1..=MAX_N).contains(&n) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "n must be between 1 and 1024",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimate_distinguishes_empty_files_from_short_sequences() {
+        let input = tempfile::NamedTempFile::new().unwrap();
+        let paths = [input.path().to_str().unwrap().to_owned()];
+        let opts = EstimateOptions {
+            k: 5,
+            l: 3,
+            n: 1024,
+            ..Default::default()
+        };
+        assert_eq!(estimate_capacity_from_files(&paths, &opts).unwrap(), 0);
+        std::fs::write(input.path(), ">short\nAC\n").unwrap();
+        assert_eq!(estimate_capacity_from_files(&paths, &opts).unwrap(), 1);
+        assert!(estimate_capacity_from_files(
+            &paths,
+            &EstimateOptions {
+                block_size: 0,
+                ..opts
+            }
+        )
+        .is_err());
+        assert!(estimate_capacity_from_files(&paths, &EstimateOptions { n: 0, ..opts }).is_err());
+    }
 
     /// Verify that `-k`, `-l`, `-n`, `-B`, `-p` flags populate [`EstimateOptions`].
     #[test]
@@ -392,6 +492,29 @@ mod tests {
         assert_eq!(opts.threads, 2);
     }
 
+    #[test]
+    fn attached_and_invalid_options() {
+        let parse = |args: &str| {
+            let args = args
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let mut opts = EstimateOptions::default();
+            parse_command_line(&args, &mut opts).map(|()| opts)
+        };
+        assert_eq!(parse("estimate_capacity -k5 -l3 -n1024").unwrap().n, 1024);
+        assert!(parse("estimate_capacity -k20 -l16 -X").is_err());
+        assert!(parse("estimate_capacity -X -k20 -l15").is_ok());
+        assert!(parse(&format!(
+            "estimate_capacity -k5 -l3 -p{}",
+            rayon::max_num_threads() + 1
+        ))
+        .is_err());
+        for bad in ["-a", "-n", "-Sabc", "-T"] {
+            assert!(parse(&format!("estimate_capacity -k5 -l3 {bad}")).is_err());
+        }
+    }
+
     /// Sanity-check that `usage()` mentions the program name and the `-k` flag.
     #[test]
     fn test_usage() {
@@ -411,7 +534,12 @@ mod tests {
             ..Default::default()
         };
         let mut sets: Vec<HashSet<u64>> = (0..opts.n).map(|_| HashSet::new()).collect();
-        process_sequence("ACGTACGTACGT", &opts, &mut sets);
+        assert!(process_sequence("ACGTACGTACGT", &opts, &mut sets[..opts.n - 1]).is_err());
+        assert!(process_sequence("A", &EstimateOptions::default(), &mut sets).is_err());
+        assert!(process_sequence("ACGTACGTé", &opts, &mut sets).is_err());
+        assert!(process_sequence("ACGT\0ACGT", &opts, &mut sets).is_err());
+        assert!(sets.iter().all(HashSet::is_empty));
+        process_sequence("ACGTACGTACGT", &opts, &mut sets).unwrap();
         assert!(sets.iter().map(|s| s.len()).sum::<usize>() > 0);
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, IsTerminal};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 
 use crate::compact_hash::CompactHashTable;
 use crate::hash::murmurhash3;
@@ -9,7 +9,14 @@ use crate::seq::BatchSequenceReader;
 use crate::taxonomy::{NCBITaxonomy, Taxonomy};
 use crate::types::*;
 
+mod gtdb;
+mod partitions;
+
+pub(crate) use gtdb::{build_gtdb, check_mirror_log, GtdbOptions, DEFAULT_SERVER as GTDB_SERVER};
+pub(crate) use partitions::{build_prepared, check_build_log, library_files, uncompressed_name};
+
 /// Options for database building.
+#[derive(Clone)]
 pub struct BuildOptions {
     pub id_to_taxon_map_filename: String,
     pub ncbi_taxonomy_directory: String,
@@ -19,6 +26,7 @@ pub struct BuildOptions {
     pub block_size: usize,
     pub subblock_size: usize,
     pub requested_bits_for_taxid: usize,
+    pub cht_cell_size: usize,
     pub num_threads: usize,
     pub input_is_protein: bool,
     pub k: usize,
@@ -27,6 +35,7 @@ pub struct BuildOptions {
     pub maximum_capacity: usize,
     pub spaced_seed_mask: u64,
     pub toggle_mask: u64,
+    /// Calculated from the requested and maximum capacities on each build.
     pub min_clear_hash_value: u64,
     pub deterministic_build: bool,
 }
@@ -42,6 +51,7 @@ impl Default for BuildOptions {
             block_size: 10 * 1024 * 1024,
             subblock_size: 1024,
             requested_bits_for_taxid: 0,
+            cht_cell_size: 32,
             num_threads: 1,
             input_is_protein: false,
             k: 0,
@@ -61,46 +71,61 @@ impl Default for BuildOptions {
 /// 0x01 bytes; this returns every sequence ID found, not just the first.
 /// IDs end at the first whitespace character after each delimiter.
 pub fn extract_ncbi_sequence_ids(header: &str) -> Vec<String> {
-    let mut list = Vec::new();
-    let mut current = String::new();
-    let mut in_id = true;
+    sequence_ids(header, "").map(str::to_owned).collect()
+}
 
-    for ch in header.bytes() {
-        if ch == 0x01 {
-            if !current.is_empty() {
-                list.push(current.clone());
-            }
-            current.clear();
-            in_id = true;
-        } else if in_id && (ch as char).is_whitespace() {
-            if !current.is_empty() {
-                list.push(current.clone());
-            }
-            current.clear();
-            in_id = false;
-        } else if in_id {
-            current.push(ch as char);
-        }
-    }
-    if !current.is_empty() {
-        list.push(current);
-    }
-    list
+// kseq splits the first description from the header. Further NCBI IDs
+// can follow a control-A delimiter anywhere in that description.
+pub(crate) fn sequence_ids<'a>(header: &'a str, comment: &'a str) -> impl Iterator<Item = &'a str> {
+    header
+        .split('\x01')
+        .chain(comment.split('\x01').skip(1))
+        .filter_map(|field| {
+            field
+                .split(|c: char| c.is_ascii_whitespace() || c == '\x0b')
+                .next()
+        })
+        .filter(|id| !id.is_empty())
 }
 
 /// Read a seqid-to-taxon mapping file.
 pub fn read_id_to_taxon_map(filename: &str) -> io::Result<BTreeMap<String, TaxId>> {
     let mut id_map = BTreeMap::new();
     let file = BufReader::new(File::open(filename)?);
-    for line in file.lines() {
+    for (i, line) in file.lines().enumerate() {
         let line = line?;
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            if let Ok(taxid) = parts[1].parse::<u64>() {
-                if taxid != 0 {
-                    id_map.insert(parts[0].to_string(), taxid);
-                }
-            }
+        // Match the ASCII delimiters used for FASTA identifiers. In
+        // particular, a nonbreaking space is part of the identifier.
+        let mut fields = line
+            .split(|c: char| c.is_ascii_whitespace() || c == '\x0b')
+            .filter(|field| !field.is_empty());
+        let Some(id) = fields.next() else {
+            continue;
+        };
+        let taxid = fields.next().and_then(|s| s.parse::<TaxId>().ok());
+        // Lookup emits a literal '#' ID as "#\t<taxid>". Preserve ordinary
+        // space-separated comments even when they start with a number.
+        if (id == "#" && !line.starts_with("#\t")) || (id.starts_with('#') && taxid.is_none()) {
+            continue;
+        }
+        let taxid = taxid.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid taxid in {filename} at line {}", i + 1),
+            )
+        })?;
+        if taxid != 0
+            && id_map
+                .insert(id.to_owned(), taxid)
+                .is_some_and(|previous| previous != taxid)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "conflicting taxids for {id:?} in {filename} at line {}",
+                    i + 1
+                ),
+            ));
         }
     }
     Ok(id_map)
@@ -115,6 +140,10 @@ pub fn generate_taxonomy(
     let nodes_file = format!("{}/nodes.dmp", ncbi_dir);
     let names_file = format!("{}/names.dmp", ncbi_dir);
 
+    crate::utilities::check_output_paths(
+        &[nodes_file.clone(), names_file.clone()],
+        &[output_filename],
+    )?;
     let mut ncbi_tax = NCBITaxonomy::new(&nodes_file, &names_file)?;
     for &taxid in id_map.values() {
         if taxid != 0 {
@@ -133,126 +162,117 @@ pub fn set_minimizer_lca(
     minimizer: u64,
     taxid: HValue,
     taxonomy: &Taxonomy,
-) {
+) -> io::Result<()> {
+    if (taxid == 0 || taxid as usize >= taxonomy.node_count()) && !hash.is_read_only() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid internal taxon for minimizer",
+        ));
+    }
     let mut old_value: HValue = 0;
     let mut new_value = taxid;
-    while !hash.compare_and_set(minimizer, new_value, &mut old_value) {
+    while !hash.try_compare_and_set(minimizer, new_value, &mut old_value)? {
+        if old_value as usize >= taxonomy.node_count() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "hash taxon outside taxonomy",
+            ));
+        }
         new_value = taxonomy.lowest_common_ancestor(new_value as u64, old_value as u64) as HValue;
     }
+    Ok(())
 }
 
 /// Deterministic per-sequence processing. The sequence is split into overlapping
 /// blocks (overlap = k-1) and each block into overlapping subblocks. Subblock
-/// minimizers are gathered into 256 hash-zone-partitioned sets, then merged into
-/// a single sorted list. A "safe prefix" of minimizers whose hash-table insertion
-/// indices are all distinct is inserted in parallel; the remainder is reprocessed
-/// after the table state changes. This enforces a thread-count-independent
-/// insertion order so the resulting database is bit-for-bit reproducible.
+/// minimizers are collected in parallel. Inserting in zone order and
+/// then key order makes collision resolution independent of scheduling.
 fn process_sequence_deterministic(
     seq: &str,
     taxid: HValue,
     hash: &CompactHashTable,
     taxonomy: &Taxonomy,
     opts: &BuildOptions,
-) {
-    use parking_lot::Mutex;
+    pool: Option<&rayon::ThreadPool>,
+) -> io::Result<()> {
+    use rayon::prelude::*;
     use std::collections::BTreeSet;
 
     const SET_CT: usize = 256;
-
+    let scanner = || {
+        MinimizerScanner::new(
+            opts.k as isize,
+            opts.l as isize,
+            opts.spaced_seed_mask,
+            !opts.input_is_protein,
+            opts.toggle_mask,
+            CURRENT_REVCOM_VERSION,
+        )
+    };
     for j in (0..seq.len()).step_by(opts.block_size) {
         let block_start = j;
-        let block_finish = (j + opts.block_size + opts.k - 1).min(seq.len());
+        let block_finish = j
+            .saturating_add(opts.block_size)
+            .saturating_add(opts.k - 1)
+            .min(seq.len());
 
-        // Gather minimizers from subblocks into zone-partitioned sets
-        let minimizer_sets: Vec<Mutex<BTreeSet<u64>>> =
-            (0..SET_CT).map(|_| Mutex::new(BTreeSet::new())).collect();
-
-        let subblocks: Vec<(usize, usize)> = (block_start..block_finish)
-            .step_by(opts.subblock_size)
-            .map(|i| {
-                let sub_finish = (i + opts.subblock_size + opts.k - 1).min(block_finish);
-                (i, sub_finish)
-            })
-            .collect();
-
-        // Process subblocks (could use rayon here for parallelism)
-        for &(sub_start, sub_finish) in &subblocks {
-            let mut scanner = MinimizerScanner::new(
-                opts.k as isize,
-                opts.l as isize,
-                opts.spaced_seed_mask,
-                !opts.input_is_protein,
-                opts.toggle_mask,
-                CURRENT_REVCOM_VERSION,
-            );
+        let gather = |scanner: &mut MinimizerScanner,
+                      sub_start: usize,
+                      insert: &mut dyn FnMut(usize, u64)| {
+            let sub_finish = sub_start
+                .saturating_add(opts.subblock_size)
+                .saturating_add(opts.k - 1)
+                .min(block_finish);
             scanner.load_sequence(seq, sub_start, sub_finish);
+            let mut previous = None;
             while let Some(minimizer) = scanner.next_minimizer() {
-                if scanner.is_ambiguous() {
+                if scanner.is_ambiguous() || previous == Some(minimizer) {
                     continue;
                 }
+                previous = Some(minimizer);
                 let hc = murmurhash3(minimizer);
                 if opts.min_clear_hash_value != 0 && hc < opts.min_clear_hash_value {
                     continue;
                 }
                 let zone = (hc % SET_CT as u64) as usize;
-                minimizer_sets[zone].lock().insert(minimizer);
+                insert(zone, minimizer);
             }
-        }
-
-        // Combine sets into a single sorted list
-        let mut minimizer_list: Vec<u64> = Vec::new();
-        for set_mutex in &minimizer_sets {
-            let set = set_mutex.lock();
-            let mut sorted: Vec<u64> = set.iter().copied().collect();
-            sorted.sort();
-            minimizer_list.extend(sorted);
-        }
-
-        let mm_ct = minimizer_list.len();
-        let mut index_list = vec![0usize; mm_ct];
-        let mut insertion_list = vec![true; mm_ct];
-
-        // Loop to enforce deterministic order
-        let mut offset = 0;
-        while offset < mm_ct {
-            // Gather insertion point information
-            for i in offset..mm_ct {
-                if insertion_list[i] {
-                    match hash.find_index(minimizer_list[i]) {
-                        Some(idx) => {
-                            insertion_list[i] = false;
-                            index_list[i] = idx;
-                        }
-                        None => {
-                            insertion_list[i] = true;
-                            // index_list[i] left as-is (not used for non-insertions)
-                        }
-                    }
-                }
+        };
+        let starts = block_start..block_finish;
+        let minimizer_sets = if let Some(pool) = pool.filter(|_| starts.len() > opts.subblock_size)
+        {
+            let zones: Vec<_> = (0..SET_CT)
+                .map(|_| parking_lot::Mutex::new(BTreeSet::new()))
+                .collect();
+            pool.install(|| {
+                starts
+                    .into_par_iter()
+                    .step_by(opts.subblock_size)
+                    .for_each_init(scanner, |scan, start| {
+                        gather(scan, start, &mut |zone, key| {
+                            zones[zone].lock().insert(key);
+                        });
+                    });
+            });
+            zones
+                .into_iter()
+                .map(parking_lot::Mutex::into_inner)
+                .collect::<Vec<_>>()
+        } else {
+            let mut zones = vec![BTreeSet::new(); SET_CT];
+            let mut scan = scanner();
+            for start in starts.step_by(opts.subblock_size) {
+                gather(&mut scan, start, &mut |zone, key| {
+                    zones[zone].insert(key);
+                });
             }
-
-            // Determine safe prefix: insertions with unique insertion points
-            let mut novel_insertion_points = BTreeSet::new();
-            let mut safe_ct = offset;
-            while safe_ct < mm_ct {
-                if insertion_list[safe_ct] {
-                    if novel_insertion_points.contains(&index_list[safe_ct]) {
-                        break;
-                    }
-                    novel_insertion_points.insert(index_list[safe_ct]);
-                }
-                safe_ct += 1;
-            }
-
-            // Insert safe prefix
-            for i in offset..safe_ct {
-                set_minimizer_lca(hash, minimizer_list[i], taxid, taxonomy);
-            }
-
-            offset = safe_ct;
+            zones
+        };
+        for minimizer in minimizer_sets.into_iter().flatten() {
+            set_minimizer_lca(hash, minimizer, taxid, taxonomy)?;
         }
     }
+    Ok(())
 }
 
 /// Fast (nondeterministic) sequence processing: scans `seq` for minimizers and
@@ -266,7 +286,7 @@ fn process_sequence_fast(
     taxonomy: &Taxonomy,
     scanner: &mut MinimizerScanner,
     min_clear_hash_value: u64,
-) {
+) -> io::Result<()> {
     scanner.load_sequence(seq, 0, usize::MAX);
     while let Some(minimizer) = scanner.next_minimizer() {
         if scanner.is_ambiguous() {
@@ -275,12 +295,50 @@ fn process_sequence_fast(
         if min_clear_hash_value != 0 && murmurhash3(minimizer) < min_clear_hash_value {
             continue;
         }
-        let mut existing_taxid: HValue = 0;
-        let mut new_taxid = taxid;
-        while !hash.compare_and_set(minimizer, new_taxid, &mut existing_taxid) {
-            new_taxid =
-                taxonomy.lowest_common_ancestor(new_taxid as u64, existing_taxid as u64) as HValue;
+        set_minimizer_lca(hash, minimizer, taxid, taxonomy)?;
+    }
+    Ok(())
+}
+
+fn sequence_taxid(
+    sequence: &Sequence,
+    id_to_taxon_map: &BTreeMap<String, TaxId>,
+    taxonomy: &Taxonomy,
+) -> TaxId {
+    sequence_ids(&sequence.header, &sequence.comment)
+        .filter_map(|seqid| id_to_taxon_map.get(seqid).copied())
+        .filter(|&external| external != 0)
+        .fold(0, |taxon, external| {
+            taxonomy.lowest_common_ancestor(taxon, taxonomy.get_internal_id(external))
+        })
+}
+
+struct BuildLog<'a> {
+    output: &'a mut dyn Write,
+    terminal: bool,
+}
+
+impl BuildLog<'_> {
+    fn progress(&mut self, records: u64, letters: u64, protein: bool) -> io::Result<()> {
+        if self.terminal {
+            write!(
+                self.output,
+                "\rProcessed {records} sequences ({letters} {})...",
+                if protein { "aa" } else { "bp" }
+            )?;
         }
+        Ok(())
+    }
+
+    fn completed(&mut self, records: u64, letters: u64, protein: bool) -> io::Result<()> {
+        if self.terminal {
+            write!(self.output, "\r")?;
+        }
+        writeln!(
+            self.output,
+            "Completed processing of {records} sequences, {letters} {}",
+            if protein { "aa" } else { "bp" }
+        )
     }
 }
 
@@ -293,136 +351,129 @@ fn process_sequences_fast(
     id_to_taxon_map: &BTreeMap<String, TaxId>,
     kraken_index: &CompactHashTable,
     taxonomy: &Taxonomy,
-) -> io::Result<()> {
-    let mut processed_seq_ct = 0usize;
-    let mut processed_ch_ct = 0usize;
-    let mut scanner = MinimizerScanner::new(
-        opts.k as isize,
-        opts.l as isize,
-        opts.spaced_seed_mask,
-        !opts.input_is_protein,
-        opts.toggle_mask,
-        CURRENT_REVCOM_VERSION,
-    );
-    let mut reader = BatchSequenceReader::new(None)?;
+    mut reader: BatchSequenceReader,
+    pool: Option<&rayon::ThreadPool>,
+    log: &mut BuildLog<'_>,
+) -> io::Result<u64> {
+    use rayon::prelude::*;
 
-    while reader.load_block(opts.block_size) {
-        while let Some(seq) = reader.next_sequence() {
-            let mut sequence = seq.clone();
-            let all_sequence_ids = extract_ncbi_sequence_ids(&sequence.header);
-            let mut taxid: TaxId = 0;
-            for seqid in &all_sequence_ids {
-                if let Some(&ext_taxid) = id_to_taxon_map.get(seqid) {
-                    if ext_taxid == 0 {
-                        continue;
-                    }
-                    taxid =
-                        taxonomy.lowest_common_ancestor(taxid, taxonomy.get_internal_id(ext_taxid));
-                }
+    let mut processed_seq_ct = 0u64;
+    let mut processed_ch_ct = 0u64;
+    let make_scanner = || {
+        MinimizerScanner::new(
+            opts.k as isize,
+            opts.l as isize,
+            opts.spaced_seed_mask,
+            !opts.input_is_protein,
+            opts.toggle_mask,
+            CURRENT_REVCOM_VERSION,
+        )
+    };
+    let process =
+        |scanner: &mut MinimizerScanner, mut sequence: Sequence| -> io::Result<(u64, u64)> {
+            let taxid = sequence_taxid(&sequence, id_to_taxon_map, taxonomy);
+            if taxid == 0 {
+                return Ok((0, 0));
             }
-            if taxid != 0 {
-                if opts.input_is_protein && !sequence.seq.ends_with('*') {
-                    sequence.seq.push('*');
-                }
-                process_sequence_fast(
-                    &sequence.seq,
-                    taxid as HValue,
-                    kraken_index,
-                    taxonomy,
-                    &mut scanner,
-                    opts.min_clear_hash_value,
-                );
-                processed_seq_ct += 1;
-                processed_ch_ct += sequence.seq.len();
+            if opts.input_is_protein && !sequence.seq.is_empty() && !sequence.seq.ends_with('*') {
+                sequence.seq.push('*');
             }
-        }
-        if io::stderr().is_terminal() {
-            eprint!(
-                "\rProcessed {} sequences ({} {})...",
-                processed_seq_ct,
-                processed_ch_ct,
-                if opts.input_is_protein { "aa" } else { "bp" }
-            );
-        }
+            process_sequence_fast(
+                &sequence.seq,
+                taxid as HValue,
+                kraken_index,
+                taxonomy,
+                scanner,
+                opts.min_clear_hash_value,
+            )?;
+            Ok((1, sequence.seq.len() as u64))
+        };
+    let sum =
+        |(records_a, bases_a), (records_b, bases_b)| (records_a + records_b, bases_a + bases_b);
+    let mut scanner = make_scanner();
+    while reader.load_input_block(opts.block_size) {
+        let (records, bases) = if let Some(pool) = pool {
+            let sequences: Vec<_> = std::iter::from_fn(|| reader.take_sequence()).collect();
+            pool.install(|| {
+                sequences
+                    .into_par_iter()
+                    .map_init(make_scanner, process)
+                    .try_reduce(|| (0, 0), |a, b| Ok(sum(a, b)))
+            })?
+        } else {
+            std::iter::from_fn(|| reader.take_sequence())
+                .map(|sequence| process(&mut scanner, sequence))
+                .try_fold((0, 0), |a, b| b.map(|record| sum(a, record)))?
+        };
+        processed_seq_ct += records;
+        processed_ch_ct += bases;
+        log.progress(processed_seq_ct, processed_ch_ct, opts.input_is_protein)?;
     }
-    if io::stderr().is_terminal() {
-        eprint!("\r");
-    }
-    eprintln!(
-        "Completed processing of {} sequences, {} {}",
-        processed_seq_ct,
-        processed_ch_ct,
-        if opts.input_is_protein { "aa" } else { "bp" }
-    );
-    Ok(())
+    reader.finish()?;
+    log.completed(processed_seq_ct, processed_ch_ct, opts.input_is_protein)?;
+    Ok(processed_seq_ct)
 }
 
 /// Slightly slower but deterministic build path: streams sequences in
 /// block-sized chunks, resolves header taxids, and dispatches to the
-/// safe-prefix deterministic minimizer-insertion routine so output is
+/// ordered minimizer insertion routine so output is
 /// independent of thread count.
 fn process_sequences(
     opts: &BuildOptions,
     id_to_taxon_map: &BTreeMap<String, TaxId>,
     kraken_index: &CompactHashTable,
     taxonomy: &Taxonomy,
-) -> io::Result<()> {
-    let mut processed_seq_ct = 0usize;
-    let mut processed_ch_ct = 0usize;
-    let mut reader = BatchSequenceReader::new(None)?;
+    mut reader: BatchSequenceReader,
+    pool: Option<&rayon::ThreadPool>,
+    log: &mut BuildLog<'_>,
+) -> io::Result<u64> {
+    let mut processed_seq_ct = 0u64;
+    let mut processed_ch_ct = 0u64;
 
-    while reader.load_block(opts.block_size) {
+    while reader.load_input_block(opts.block_size) {
         while let Some(sequence) = reader.next_sequence() {
-            let all_sequence_ids = extract_ncbi_sequence_ids(&sequence.header);
-            let mut taxid: TaxId = 0;
-            for seqid in &all_sequence_ids {
-                if let Some(&ext_taxid) = id_to_taxon_map.get(seqid) {
-                    if ext_taxid == 0 {
-                        continue;
-                    }
-                    taxid =
-                        taxonomy.lowest_common_ancestor(taxid, taxonomy.get_internal_id(ext_taxid));
-                }
-            }
+            let taxid = sequence_taxid(sequence, id_to_taxon_map, taxonomy);
             if taxid != 0 {
                 let mut seq = sequence.seq.clone();
-                if opts.input_is_protein && !seq.ends_with('*') {
+                if opts.input_is_protein && !seq.is_empty() && !seq.ends_with('*') {
                     seq.push('*');
                 }
-                process_sequence_deterministic(&seq, taxid as HValue, kraken_index, taxonomy, opts);
+                process_sequence_deterministic(
+                    &seq,
+                    taxid as HValue,
+                    kraken_index,
+                    taxonomy,
+                    opts,
+                    pool,
+                )?;
                 processed_seq_ct += 1;
-                processed_ch_ct += seq.len();
+                processed_ch_ct += seq.len() as u64;
             }
         }
-        if io::stderr().is_terminal() {
-            eprint!(
-                "\rProcessed {} sequences ({} {})...",
-                processed_seq_ct,
-                processed_ch_ct,
-                if opts.input_is_protein { "aa" } else { "bp" }
-            );
-        }
+        log.progress(processed_seq_ct, processed_ch_ct, opts.input_is_protein)?;
     }
-    if io::stderr().is_terminal() {
-        eprint!("\r");
-    }
-    eprintln!(
-        "Completed processing of {} sequences, {} {}",
-        processed_seq_ct,
-        processed_ch_ct,
-        if opts.input_is_protein { "aa" } else { "bp" }
-    );
-    Ok(())
+    reader.finish()?;
+    log.completed(processed_seq_ct, processed_ch_ct, opts.input_is_protein)?;
+    Ok(processed_seq_ct)
 }
 
 /// Parse `build_db` command-line arguments into `opts`, validating mutually
 /// exclusive flags, required parameters, and the relationships between `k`/`l`
 /// and block/subblock sizes. Mirrors the original `getopt`-based parser.
 fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()> {
+    let args = crate::utilities::expand_options(args, "BbCrpHmnotSTklcM", &[])?;
+    let host_size = |sig: i64| {
+        usize::try_from(sig).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "build parameter exceeds host limits",
+            )
+        })
+    };
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
-            "-h" | "-?" => return Err(io::Error::other(usage(0))),
+            "-h" | "-?" => return Err(crate::cli::help_requested(usage(0))),
             "-B" => {
                 i += 1;
                 let sig = args
@@ -438,7 +489,7 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
                         "must have positive block size",
                     ));
                 }
-                opts.block_size = sig as usize;
+                opts.block_size = host_size(sig)?;
             }
             "-b" => {
                 i += 1;
@@ -458,7 +509,20 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
                         "must have positive subblock size",
                     ));
                 }
-                opts.subblock_size = sig as usize;
+                opts.subblock_size = host_size(sig)?;
+            }
+            "-C" => {
+                i += 1;
+                opts.cht_cell_size = match args.get(i).map(String::as_str) {
+                    Some("32") => 32,
+                    Some("40") => 40,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "CHT cell size should be either 32 or 40 bits",
+                        ))
+                    }
+                };
             }
             "-r" => {
                 i += 1;
@@ -484,7 +548,7 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
                         "can't have more than 31 bits of storage for taxid",
                     ));
                 }
-                opts.requested_bits_for_taxid = sig as usize;
+                opts.requested_bits_for_taxid = host_size(sig)?;
             }
             "-p" => {
                 i += 1;
@@ -504,7 +568,13 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
                         "can't have negative number of threads",
                     ));
                 }
-                opts.num_threads = sig as usize;
+                opts.num_threads = host_size(sig)?;
+                if opts.num_threads > rayon::max_num_threads() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "thread count exceeds Rayon limit",
+                    ));
+                }
             }
             "-H" => {
                 i += 1;
@@ -555,7 +625,7 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
                         "k must be positive integer",
                     ));
                 }
-                opts.k = sig as usize;
+                opts.k = host_size(sig)?;
             }
             "-l" => {
                 i += 1;
@@ -578,7 +648,7 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
                         "l must be no more than 31",
                     ));
                 }
-                opts.l = sig as usize;
+                opts.l = host_size(sig)?;
             }
             "-c" => {
                 i += 1;
@@ -598,7 +668,7 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
                         "capacity must be positive integer",
                     ));
                 }
-                opts.capacity = sig as usize;
+                opts.capacity = host_size(sig)?;
             }
             "-M" => {
                 i += 1;
@@ -618,11 +688,16 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
                         "max capacity must be positive integer",
                     ));
                 }
-                opts.maximum_capacity = sig as usize;
+                opts.maximum_capacity = host_size(sig)?;
             }
             "-F" => opts.deterministic_build = false,
             "-X" => opts.input_is_protein = true,
-            _ => {}
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unknown option: {other}"),
+                ))
+            }
         }
         i += 1;
     }
@@ -660,6 +735,7 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
             "k cannot be less than l",
         ));
     }
+    crate::minimizer::validate_lengths(opts.k, opts.l, !opts.input_is_protein)?;
     if opts.block_size < opts.subblock_size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -674,6 +750,28 @@ fn parse_command_line(args: &[String], opts: &mut BuildOptions) -> io::Result<()
     }
 
     Ok(())
+}
+
+fn new_hash_table(
+    capacity: usize,
+    cell_size: usize,
+    taxid_bits: usize,
+) -> io::Result<CompactHashTable> {
+    if !matches!(cell_size, 32 | 40) || !(1..=31).contains(&taxid_bits) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported compact hash table cell or taxid width",
+        ));
+    }
+    // RC2 reconstructs 40-bit cells' key fragments with signed 32-bit
+    // intermediates. At least nine value bits keep the key within 31 bits,
+    // so the C++ reader can interpret databases written by this builder.
+    let taxid_bits = if cell_size == 40 {
+        taxid_bits.max(9)
+    } else {
+        taxid_bits
+    };
+    CompactHashTable::try_new(capacity, cell_size - taxid_bits, taxid_bits)
 }
 
 /// Return the build_db usage text. The `exit_code` argument is preserved for
@@ -701,6 +799,7 @@ fn usage(_exit_code: i32) -> String {
         "  -B INT        Read block size",
         "  -b INT        Read subblock size",
         "  -r INT        Bit storage requested for taxid",
+        "  -C INT        Compact hash table cell width in bits (default: 32)",
     ]
     .join("\n")
 }
@@ -711,90 +810,117 @@ fn usage(_exit_code: i32) -> String {
 /// stdin sequences, and writes `hash.k2d` and the IndexOptions file. Equivalent
 /// to `main()` in the original `build_db.cc`.
 pub fn build_db_main(args: &[String]) -> io::Result<()> {
-    let mut opts = BuildOptions {
-        spaced_seed_mask: DEFAULT_SPACED_SEED_MASK,
-        toggle_mask: DEFAULT_TOGGLE_MASK,
-        input_is_protein: false,
-        num_threads: 1,
-        block_size: 10 * 1024 * 1024,
-        subblock_size: 1024,
-        requested_bits_for_taxid: 0,
-        min_clear_hash_value: 0,
-        maximum_capacity: 0,
-        deterministic_build: true,
-        ..BuildOptions::default()
-    };
+    let mut opts = BuildOptions::default();
     parse_command_line(args, &mut opts)?;
-
-    let id_map = read_id_to_taxon_map(&opts.id_to_taxon_map_filename)?;
-    generate_taxonomy(
-        &opts.ncbi_taxonomy_directory,
-        &id_map,
-        &opts.taxonomy_filename,
-    )?;
-    eprintln!("Taxonomy parsed and converted.");
-
-    let mut taxonomy = Taxonomy::from_file(&opts.taxonomy_filename, false)?;
-    taxonomy.generate_external_to_internal_id_map();
-    let mut bits_needed_for_value = 1usize;
-    while (1usize << bits_needed_for_value) < taxonomy.node_count() {
-        bits_needed_for_value += 1;
-    }
-    if opts.requested_bits_for_taxid > 0 && bits_needed_for_value > opts.requested_bits_for_taxid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "more bits required for storing taxid",
-        ));
-    }
-
-    let bits_for_taxid = bits_needed_for_value.max(opts.requested_bits_for_taxid);
-    let mut actual_capacity = opts.capacity;
-    if opts.maximum_capacity > 0 {
-        let frac = opts.maximum_capacity as f64 / opts.capacity as f64;
-        if frac > 1.0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "maximum capacity larger than requested capacity",
-            ));
-        }
-        opts.min_clear_hash_value = ((1.0 - frac) * u64::MAX as f64) as u64;
-        actual_capacity = opts.maximum_capacity;
-    }
-
-    let kraken_index = CompactHashTable::new(actual_capacity, 32 - bits_for_taxid, bits_for_taxid);
-    eprintln!(
-        "CHT created with {} bits reserved for taxid.",
-        bits_for_taxid
-    );
-
-    if opts.deterministic_build {
-        process_sequences(&opts, &id_map, &kraken_index, &taxonomy)?;
-    } else {
-        process_sequences_fast(&opts, &id_map, &kraken_index, &taxonomy)?;
-    }
-
-    eprint!("Writing data to disk... ");
-    kraken_index.write_table(&opts.hashtable_filename)?;
-
-    let mut index_opts = IndexOptions::new();
-    index_opts.k = opts.k;
-    index_opts.l = opts.l;
-    index_opts.spaced_seed_mask = opts.spaced_seed_mask;
-    index_opts.toggle_mask = opts.toggle_mask;
-    index_opts.dna_db = !opts.input_is_protein;
-    index_opts.minimum_acceptable_hash_value = opts.min_clear_hash_value;
-    index_opts.revcom_version = CURRENT_REVCOM_VERSION;
-    index_opts.db_version = 0;
-    index_opts.db_type = 0;
-    index_opts.write_to_file(&opts.options_filename)?;
-    eprintln!(" complete.");
-    Ok(())
+    build_database(&mut opts)
 }
 
 /// Build the database from input sequences read from stdin.
 pub fn build_database(opts: &mut BuildOptions) -> io::Result<()> {
+    build_staged(opts, &[])
+}
+
+// Prepared builds already own a staging directory. Explicit output paths
+// need one on each destination filesystem, including for the taxonomy
+// generated before the first input record is read.
+fn build_staged(opts: &mut BuildOptions, files: &[String]) -> io::Result<()> {
+    use std::path::Path;
+    let taxonomy = Path::new(&opts.ncbi_taxonomy_directory);
+    let mut inputs = vec![
+        opts.id_to_taxon_map_filename.clone(),
+        taxonomy.join("nodes.dmp").to_string_lossy().into_owned(),
+        taxonomy.join("names.dmp").to_string_lossy().into_owned(),
+    ];
+    if files.is_empty() {
+        inputs.push("-".into());
+    } else {
+        inputs.extend_from_slice(files);
+    }
+    crate::utilities::check_output_paths(
+        &inputs,
+        &[
+            &opts.taxonomy_filename,
+            &opts.options_filename,
+            &opts.hashtable_filename,
+        ],
+    )?;
+    let mut pending = opts.clone();
+    let mut stages = Vec::new();
+    let mut outputs = Vec::new();
+    let invalid = |msg| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    for (filename, allow_stream) in [
+        (&mut pending.taxonomy_filename, false),
+        (&mut pending.options_filename, true),
+        (&mut pending.hashtable_filename, false),
+    ] {
+        if crate::utilities::is_stdout_path(filename) {
+            if allow_stream {
+                continue;
+            }
+            return Err(invalid("expected a regular database file"));
+        }
+        let path = Path::new(filename);
+        if allow_stream
+            && path
+                .metadata()
+                .is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+        {
+            continue;
+        }
+        let (target, _) = crate::utilities::staged_destination(path)?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| invalid("missing output directory"))?;
+        let stage = tempfile::Builder::new()
+            .prefix(".kraken-build-")
+            .tempdir_in(parent)?;
+        let staged = stage.path().join("data");
+        *filename = staged
+            .to_str()
+            .ok_or_else(|| invalid("non-UTF-8 output path"))?
+            .to_owned();
+        outputs.push((staged, target));
+        stages.push(stage);
+    }
+    build_database_from_files(
+        &mut pending,
+        files,
+        &mut BuildLog {
+            terminal: io::stderr().is_terminal(),
+            output: &mut io::stderr(),
+        },
+    )?;
+    crate::utilities::publish_paths(&outputs)?;
+    opts.min_clear_hash_value = pending.min_clear_hash_value;
+    Ok(())
+}
+
+fn build_database_from_files(
+    opts: &mut BuildOptions,
+    files: &[String],
+    log: &mut BuildLog<'_>,
+) -> io::Result<()> {
+    crate::minimizer::validate_lengths(opts.k, opts.l, !opts.input_is_protein)?;
+    if opts.block_size == 0
+        || opts.subblock_size == 0
+        || opts.subblock_size > opts.block_size
+        || opts.capacity == 0
+        || !(1..=rayon::max_num_threads()).contains(&opts.num_threads)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "require positive capacity, valid thread count and 0 < subblock size <= block size",
+        ));
+    }
     // Read ID-to-taxon map
     let id_map = read_id_to_taxon_map(&opts.id_to_taxon_map_filename)?;
+
+    if id_map.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no mapped sequence IDs",
+        ));
+    }
 
     // Generate taxonomy
     generate_taxonomy(
@@ -802,7 +928,7 @@ pub fn build_database(opts: &mut BuildOptions) -> io::Result<()> {
         &id_map,
         &opts.taxonomy_filename,
     )?;
-    eprintln!("Taxonomy parsed and converted.");
+    writeln!(log.output, "Taxonomy parsed and converted.")?;
 
     // Load taxonomy
     let mut taxonomy = Taxonomy::from_file(&opts.taxonomy_filename, false)?;
@@ -813,31 +939,84 @@ pub fn build_database(opts: &mut BuildOptions) -> io::Result<()> {
     while (1usize << bits_needed) < taxonomy.node_count() {
         bits_needed += 1;
     }
+    if opts.requested_bits_for_taxid > 0 && bits_needed > opts.requested_bits_for_taxid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "more bits required for storing taxid",
+        ));
+    }
     let bits_for_taxid = bits_needed.max(opts.requested_bits_for_taxid);
 
     // Handle maximum capacity (subsampling)
     let actual_capacity = if opts.maximum_capacity > 0 {
+        if opts.maximum_capacity > opts.capacity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "maximum capacity larger than requested capacity",
+            ));
+        }
         let frac = opts.maximum_capacity as f64 / opts.capacity as f64;
         opts.min_clear_hash_value = ((1.0 - frac) * u64::MAX as f64) as u64;
         opts.maximum_capacity
     } else {
+        opts.min_clear_hash_value = 0;
         opts.capacity
     };
 
-    let hash = CompactHashTable::new(actual_capacity, 32 - bits_for_taxid, bits_for_taxid);
-    eprintln!(
+    let hash = new_hash_table(actual_capacity, opts.cht_cell_size, bits_for_taxid)?;
+    writeln!(
+        log.output,
         "CHT created with {} bits reserved for taxid.",
-        bits_for_taxid
-    );
+        hash.value_bits()
+    )?;
 
-    if opts.deterministic_build {
-        process_sequences(opts, &id_map, &hash, &taxonomy)?;
+    let pool = (opts.num_threads > 1)
+        .then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(opts.num_threads)
+                .build()
+        })
+        .transpose()
+        .map_err(io::Error::other)?;
+    let process = if opts.deterministic_build {
+        process_sequences
     } else {
-        process_sequences_fast(opts, &id_map, &hash, &taxonomy)?;
+        process_sequences_fast
+    };
+    let mut matched = false;
+    if files.is_empty() {
+        matched = process(
+            opts,
+            &id_map,
+            &hash,
+            &taxonomy,
+            BatchSequenceReader::new(None)?,
+            pool.as_ref(),
+            log,
+        )? > 0;
+    } else {
+        for file in files {
+            matched |= process(
+                opts,
+                &id_map,
+                &hash,
+                &taxonomy,
+                BatchSequenceReader::new(Some(file))?,
+                pool.as_ref(),
+                log,
+            )? > 0;
+        }
+    }
+
+    if !matched {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no input sequences matched the sequence ID map",
+        ));
     }
 
     // Write outputs
-    eprint!("Writing data to disk... ");
+    write!(log.output, "Writing data to disk... ")?;
     hash.write_table(&opts.hashtable_filename)?;
 
     let mut index_opts = IndexOptions::new();
@@ -849,10 +1028,8 @@ pub fn build_database(opts: &mut BuildOptions) -> io::Result<()> {
     index_opts.minimum_acceptable_hash_value = opts.min_clear_hash_value;
     index_opts.revcom_version = CURRENT_REVCOM_VERSION;
 
-    index_opts
-        .write_to_file(&opts.options_filename)
-        .expect("Failed to write index options");
-    eprintln!(" complete.");
+    index_opts.write_to_file(&opts.options_filename)?;
+    writeln!(log.output, " complete.")?;
 
     Ok(())
 }
@@ -860,6 +1037,101 @@ pub fn build_database(opts: &mut BuildOptions) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_build_preserves_all_outputs_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path();
+        let path = |name| db.join(name).to_str().unwrap().to_owned();
+        std::fs::create_dir(db.join("other")).unwrap();
+        std::fs::write(path("nodes.dmp"), "1\t|\t1\t|\tno rank\t|\n").unwrap();
+        std::fs::write(
+            path("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n",
+        )
+        .unwrap();
+        std::fs::write(path("ids"), "a\t1\n").unwrap();
+        let mut opts = BuildOptions {
+            taxonomy_filename: path("taxo"),
+            hashtable_filename: path("hash"),
+            options_filename: path("other/opts"),
+            ncbi_taxonomy_directory: path("."),
+            id_to_taxon_map_filename: path("ids"),
+            capacity: 1024,
+            k: 5,
+            l: 3,
+            ..Default::default()
+        };
+        let files = [path("input")];
+        let mut oversized = opts.clone();
+        oversized.capacity = usize::MAX - 1;
+        oversized.maximum_capacity = usize::MAX;
+        assert!(build_staged(&mut oversized, &files)
+            .unwrap_err()
+            .to_string()
+            .contains("maximum capacity larger"));
+        for name in ["taxo", "hash", "other/opts"] {
+            std::fs::write(path(name), "previous").unwrap();
+        }
+        for fast in [false, true] {
+            opts.deterministic_build = !fast;
+            for input in ["invalid FASTA\n", "", ">unknown\nACGTACGT\n"] {
+                std::fs::write(&files[0], input).unwrap();
+                assert!(build_staged(&mut opts, &files).is_err());
+            }
+        }
+        for name in ["taxo", "hash", "other/opts"] {
+            assert_eq!(std::fs::read(path(name)).unwrap(), b"previous");
+        }
+        std::fs::write(&files[0], ">a\nACGTACGT\n").unwrap();
+        std::fs::hard_link(&files[0], path("input-alias")).unwrap();
+        for name in ["ids", "nodes.dmp", "names.dmp", "input", "input-alias"] {
+            let mut conflict = opts.clone();
+            conflict.options_filename = path(name);
+            let before = std::fs::read(path(name)).unwrap();
+            assert!(build_staged(&mut conflict, &files).is_err());
+            assert_eq!(std::fs::read(path(name)).unwrap(), before);
+        }
+        build_staged(&mut opts, &files).unwrap();
+        assert!(
+            CompactHashTable::from_file(&path("hash"), false)
+                .unwrap()
+                .size()
+                > 0
+        );
+        assert_eq!(
+            IndexOptions::read_from_file(&path("other/opts")).unwrap().k,
+            5
+        );
+        assert_eq!(
+            Taxonomy::from_file(&path("taxo"), false)
+                .unwrap()
+                .node_count(),
+            2
+        );
+        opts.maximum_capacity = 512;
+        build_staged(&mut opts, &files).unwrap();
+        assert_ne!(opts.min_clear_hash_value, 0);
+        opts.maximum_capacity = 0;
+        build_staged(&mut opts, &files).unwrap();
+        assert_eq!(opts.min_clear_hash_value, 0);
+        assert_eq!(
+            IndexOptions::read_from_file(&path("other/opts"))
+                .unwrap()
+                .minimum_acceptable_hash_value,
+            0
+        );
+        let hash = CompactHashTable::new(13, 28, 4);
+        let taxonomy = Taxonomy::from_file(&path("taxo"), false).unwrap();
+        assert!(set_minimizer_lca(&hash, 42, 3, &taxonomy).is_err());
+        assert_eq!(hash.get(42), 0);
+        assert!(hash.compare_and_set(42, 3, &mut 0));
+        assert!(set_minimizer_lca(&hash, 42, 1, &taxonomy).is_err());
+        opts.options_filename = path("hash");
+        assert!(build_staged(&mut opts, &files).is_err());
+        std::fs::write(path("ids"), "a\t1\nb\tbad\n").unwrap();
+        assert!(read_id_to_taxon_map(&path("ids")).is_err());
+    }
 
     #[test]
     fn test_build_db_parse_command_line() {
@@ -878,11 +1150,10 @@ mod tests {
             "-k".to_string(),
             "35".to_string(),
             "-l".to_string(),
-            "31".to_string(),
+            "15".to_string(),
             "-c".to_string(),
             "1000".to_string(),
-            "-F".to_string(),
-            "-X".to_string(),
+            "-FXC40".to_string(),
         ];
         let mut opts = BuildOptions::default();
         parse_command_line(&args, &mut opts).unwrap();
@@ -892,10 +1163,106 @@ mod tests {
         assert_eq!(opts.ncbi_taxonomy_directory, "taxonomy");
         assert_eq!(opts.options_filename, "opts.k2d");
         assert_eq!(opts.k, 35);
-        assert_eq!(opts.l, 31);
+        assert_eq!(opts.l, 15);
         assert_eq!(opts.capacity, 1000);
+        assert_eq!(opts.cht_cell_size, 40);
         assert!(!opts.deterministic_build);
         assert!(opts.input_is_protein);
+        let mut invalid = args;
+        invalid.push(format!("-p{}", rayon::max_num_threads() + 1));
+        assert!(parse_command_line(&invalid, &mut BuildOptions::default()).is_err());
+        invalid.pop();
+        invalid.push(format!("-k{}", usize::MAX as u128 + 6));
+        assert!(parse_command_line(&invalid, &mut BuildOptions::default()).is_err());
+        invalid.pop();
+        invalid.push("-l16".to_string());
+        assert!(parse_command_line(&invalid, &mut BuildOptions::default()).is_err());
+    }
+
+    #[test]
+    fn sequence_id_map_rejects_conflicting_nonzero_taxids() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let name = file.path().to_str().unwrap();
+        std::fs::write(name, "a\t7\na\t0\na\t7\n").unwrap();
+        assert_eq!(read_id_to_taxon_map(name).unwrap()["a"], 7);
+        std::fs::write(name, "a\t7\na\t0\na\t8\n").unwrap();
+        let error = read_id_to_taxon_map(name).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("line 3"));
+    }
+
+    #[test]
+    fn non_redundant_headers_preserve_utf8() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "# comment\n# 12 records\n#seqid\ttaxid\n#α\t7\nβ\u{a0}2\t8\n#\t42\n",
+        )
+        .unwrap();
+        let map = read_id_to_taxon_map(file.path().to_str().unwrap()).unwrap();
+        let ids = extract_ncbi_sequence_ids("#α first\x01β\u{a0}2 second");
+        assert_eq!(map.len(), 3);
+        assert_eq!(map["#"], 42);
+        assert_eq!(map[&ids[0]], 7);
+        assert_eq!(map[&ids[1]], 8);
+        assert_eq!(
+            extract_ncbi_sequence_ids("a desc\x01 not_an_id\x01b\x0bextra"),
+            ["a", "b"]
+        );
+        let mut reader =
+            BatchSequenceReader::from_reader(">α first\x01β second\nACGT\n".as_bytes());
+        assert!(reader.load_batch(1));
+        let record = reader.next_sequence().unwrap();
+        assert_eq!(
+            sequence_ids(&record.header, &record.comment).collect::<Vec<_>>(),
+            ["α", "β"]
+        );
+        assert_eq!(extract_ncbi_sequence_ids("α first\x01β second"), ["α", "β"]);
+    }
+
+    #[test]
+    fn subblock_boundaries_do_not_create_partial_windows() {
+        let taxonomy = Taxonomy::from_file(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/taxo.k2d"),
+            false,
+        )
+        .unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let mut opts = BuildOptions {
+            k: 9,
+            l: 6,
+            block_size: 103,
+            subblock_size: 103,
+            ..Default::default()
+        };
+        let mut seed = 137u64;
+        let sequences: Vec<String> = (0..45)
+            .map(|_| {
+                (0..55)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        b"ACGT"[(seed >> 62) as usize] as char
+                    })
+                    .collect()
+            })
+            .collect();
+        let build = |opts: &BuildOptions, pool: Option<&rayon::ThreadPool>| {
+            let hash = CompactHashTable::new(5000, 30, 2);
+            for seq in &sequences {
+                process_sequence_deterministic(seq, 1, &hash, &taxonomy, opts, pool).unwrap();
+            }
+            let path = db.path().join("hash");
+            hash.write_table(path.to_str().unwrap()).unwrap();
+            std::fs::read(path).unwrap()
+        };
+        let whole = build(&opts, None);
+        opts.subblock_size = 31;
+        assert_eq!(build(&opts, None), whole);
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        assert_eq!(build(&opts, Some(&workers)), whole);
     }
 
     #[test]

@@ -24,13 +24,38 @@
 use crate::mmap_file::MMapFile;
 use crate::types::TaxonomyNode;
 use ahash::AHashMap as HashMap;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 /// Magic header for the binary taxonomy file format.
 /// C++ writes strlen("K2TAXDAT") = 8 bytes (no null terminator on disk).
 const FILE_MAGIC: &[u8] = b"K2TAXDAT";
+
+/// Parse NCBI secondary taxon IDs identically for prepared and GTDB builds.
+pub(crate) fn ncbi_redirects(path: &std::path::Path) -> io::Result<BTreeMap<u64, u64>> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let mut redirects = BTreeMap::new();
+    for line in BufReader::new(File::open(path.join("merged.dmp"))?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut fields = line.split('|');
+        let mut next = || {
+            fields
+                .next()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&id| id != 0)
+                .ok_or_else(|| invalid("invalid taxid in merged.dmp".into()))
+        };
+        let (old, new) = (next()?, next()?);
+        if redirects.insert(old, new).is_some_and(|prev| prev != new) {
+            return Err(invalid(format!("conflicting redirects for {old}")));
+        }
+    }
+    Ok(redirects)
+}
 
 /// NCBI taxonomy — parses nodes.dmp and names.dmp, converts to Kraken 2 format.
 /// Uses BTreeMap/BTreeSet to match the iteration order of C++ std::map/std::set.
@@ -47,133 +72,165 @@ impl NCBITaxonomy {
     /// Parse NCBI nodes.dmp and names.dmp files.
     /// Exact port of C++ `NCBITaxonomy::NCBITaxonomy()`.
     pub fn new(nodes_filename: &str, names_filename: &str) -> io::Result<Self> {
-        let mut tax = NCBITaxonomy {
+        let mut tax = Self::for_merge();
+        tax.extend_dump(nodes_filename, names_filename)?;
+        Ok(tax)
+    }
+
+    pub(crate) fn for_merge() -> Self {
+        NCBITaxonomy {
             parent_map: BTreeMap::new(),
             name_map: BTreeMap::new(),
             rank_map: BTreeMap::new(),
             child_map: BTreeMap::new(),
-            marked_nodes: BTreeSet::new(),
+            marked_nodes: BTreeSet::from([1]),
             known_ranks: BTreeSet::new(),
-        };
+        }
+    }
 
+    // Clean removes the source dumps and ID map. The binary taxonomy
+    // contains exactly the marked nodes and their ancestors.
+    pub(crate) fn extend_index(&mut self, taxonomy: &Taxonomy) -> io::Result<()> {
+        for node in taxonomy.nodes().iter().skip(1) {
+            let id = node.external_id;
+            let parent = if id == 1 {
+                0
+            } else {
+                taxonomy.node(node.parent_id).external_id
+            };
+            self.marked_nodes.insert(id);
+            if let Some(&known) = self.parent_map.get(&id) {
+                if known != parent {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("conflicting parent for taxid {id}"),
+                    ));
+                }
+                continue;
+            }
+            self.parent_map.insert(id, parent);
+            self.child_map.entry(parent).or_default().insert(id);
+            self.name_map
+                .insert(id, taxonomy.name_at_offset(node.name_offset).to_owned());
+            let rank = taxonomy.rank_at_offset(node.rank_offset).to_owned();
+            self.known_ranks.insert(rank.clone());
+            self.rank_map.insert(id, rank);
+        }
+        Ok(())
+    }
+
+    /// Merge compatible partition dumps before marking taxa. Keep the
+    /// first name and rank for shared nodes, but require identical parents.
+    pub(crate) fn extend_dump(
+        &mut self,
+        nodes_filename: &str,
+        names_filename: &str,
+    ) -> io::Result<()> {
+        let merging = !self.parent_map.is_empty();
         let delim = "\t|\t";
 
-        // Parse nodes.dmp
-        let nodes_file = BufReader::new(File::open(nodes_filename)?);
-        for line in nodes_file.lines() {
-            let mut line = line?;
-            // Discard trailing "\t|"
-            if line.ends_with("\t|") {
-                line.truncate(line.len() - 2);
-            }
+        let invalid = |file: &str, line: usize| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid taxonomy entry in {file} at line {}", line + 1),
+            )
+        };
+        let parse_id = |token: Option<&str>| token?.parse::<u64>().ok().filter(|&id| id != 0);
 
-            let mut node_id: u64 = 0;
-            let mut parent_id: u64 = 0;
-            let mut rank = String::new();
-
-            let mut pos1 = 0;
-            let mut field_ct = 0;
-
-            loop {
-                field_ct += 1;
-                if field_ct > 10 {
-                    break;
+        for (i, line) in BufReader::new(File::open(nodes_filename)?)
+            .lines()
+            .enumerate()
+        {
+            let line = line?;
+            let mut fields = line.strip_suffix("\t|").unwrap_or(&line).split(delim);
+            let bad_row = || invalid(nodes_filename, i);
+            let node_id = parse_id(fields.next()).ok_or_else(bad_row)?;
+            let parent = fields.next().ok_or_else(bad_row)?;
+            let parent_id = if node_id == 1 {
+                if !matches!(parent.parse::<u64>(), Ok(0 | 1)) {
+                    return Err(bad_row());
                 }
-
-                let (token, next_pos) = if let Some(pos2) = line[pos1..].find(delim) {
-                    (
-                        line[pos1..pos1 + pos2].to_string(),
-                        Some(pos1 + pos2 + delim.len()),
-                    )
-                } else {
-                    (line[pos1..].to_string(), None)
-                };
-
-                match field_ct {
-                    1 => {
-                        node_id = token.parse::<u64>().unwrap_or(0);
-                        assert!(node_id != 0, "attempt to create taxonomy w/ node ID == 0");
-                    }
-                    2 => {
-                        parent_id = token.parse::<u64>().unwrap_or(0);
-                    }
-                    3 => {
-                        rank = token;
-                        break; // finished = true
-                    }
-                    _ => {}
+                0
+            } else {
+                parse_id(Some(parent)).ok_or_else(bad_row)?
+            };
+            let rank = fields
+                .next()
+                .filter(|s| !s.contains('\0'))
+                .ok_or_else(bad_row)?;
+            if let Some(&known) = self.parent_map.get(&node_id) {
+                if known != parent_id {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{nodes_filename} has a conflicting parent for taxid {node_id}"),
+                    ));
                 }
-
-                match next_pos {
-                    Some(np) => pos1 = np,
-                    None => break,
+                if !merging {
+                    return Err(bad_row());
                 }
+                continue;
             }
-
-            if node_id == 1 {
-                parent_id = 0;
-            }
-            tax.parent_map.insert(node_id, parent_id);
-            tax.child_map.entry(parent_id).or_default().insert(node_id);
-            tax.known_ranks.insert(rank.clone());
-            tax.rank_map.insert(node_id, rank);
+            self.parent_map.insert(node_id, parent_id);
+            let rank = rank.to_owned();
+            self.child_map.entry(parent_id).or_default().insert(node_id);
+            self.known_ranks.insert(rank.clone());
+            self.rank_map.insert(node_id, rank);
+        }
+        if !self.parent_map.contains_key(&1) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "taxonomy is missing root node 1",
+            ));
         }
 
-        // Parse names.dmp
-        let names_file = BufReader::new(File::open(names_filename)?);
-        for line in names_file.lines() {
-            let mut line = line?;
-            if line.ends_with("\t|") {
-                line.truncate(line.len() - 2);
-            }
-
-            let mut node_id: u64 = 0;
-            let mut name = String::new();
-
-            let mut pos1 = 0;
-            let mut field_ct = 0;
-
-            loop {
-                field_ct += 1;
-                if field_ct > 10 {
-                    break;
+        // Check duplicate scientific names within this dump independently
+        // of partition precedence. Move matching names from the earlier
+        // partitions so a shared taxonomy needs only one copy of each label.
+        let mut earlier = std::mem::take(&mut self.name_map);
+        for (i, line) in BufReader::new(File::open(names_filename)?)
+            .lines()
+            .enumerate()
+        {
+            let line = line?;
+            let mut fields = line.strip_suffix("\t|").unwrap_or(&line).split(delim);
+            let bad_row = || invalid(names_filename, i);
+            let node_id = parse_id(fields.next()).ok_or_else(bad_row)?;
+            let name = fields
+                .next()
+                .filter(|s| !s.contains('\0'))
+                .ok_or_else(bad_row)?;
+            if fields.nth(1).ok_or_else(bad_row)? == "scientific name" {
+                // Reports and named classifications use these bytes as
+                // field and record separators, with no escaping.
+                if name.contains(['\t', '\r', '\n']) {
+                    return Err(bad_row());
                 }
-
-                let (token, next_pos) = if let Some(pos2) = line[pos1..].find(delim) {
-                    (
-                        line[pos1..pos1 + pos2].to_string(),
-                        Some(pos1 + pos2 + delim.len()),
-                    )
-                } else {
-                    (line[pos1..].to_string(), None)
-                };
-
-                match field_ct {
-                    1 => {
-                        node_id = token.parse::<u64>().unwrap_or(0);
-                        assert!(node_id != 0, "attempt to create taxonomy w/ node ID == 0");
-                    }
-                    2 => {
-                        name = token;
-                    }
-                    4 => {
-                        if token == "scientific name" {
-                            tax.name_map.insert(node_id, name.clone());
+                match self.name_map.entry(node_id) {
+                    Entry::Occupied(entry) => {
+                        if entry.get() != name {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "conflicting scientific names for taxid {node_id} in {names_filename} at line {}",
+                                    i + 1
+                                ),
+                            ));
                         }
-                        break; // finished = true
                     }
-                    _ => {}
-                }
-
-                match next_pos {
-                    Some(np) => pos1 = np,
-                    None => break,
+                    Entry::Vacant(entry) => {
+                        let label = match earlier.entry(node_id) {
+                            Entry::Occupied(old) if old.get() == name => old.remove(),
+                            _ => name.to_owned(),
+                        };
+                        entry.insert(label);
+                    }
                 }
             }
         }
 
-        tax.marked_nodes.insert(1); // mark root node
-        Ok(tax)
+        // Earlier names take precedence where partitions disagree.
+        self.name_map.extend(earlier);
+        Ok(())
     }
 
     /// Mark a node and all its unmarked ancestors.
@@ -188,6 +245,10 @@ impl NCBITaxonomy {
     /// Convert the marked NCBI taxonomy to Kraken 2 binary format and write to disk.
     /// Exact port of C++ `NCBITaxonomy::ConvertToKrakenTaxonomy()`.
     pub fn convert_to_kraken_taxonomy(&self, filename: &str) -> io::Result<()> {
+        self.to_kraken_taxonomy()?.write_to_disk(filename)
+    }
+
+    pub(crate) fn to_kraken_taxonomy(&self) -> io::Result<Taxonomy> {
         let node_count = self.marked_nodes.len() + 1; // +1 because 0 is illegal value
         let mut nodes = vec![TaxonomyNode::default(); node_count];
 
@@ -252,21 +313,36 @@ impl NCBITaxonomy {
             let name = self
                 .name_map
                 .get(&external_node_id)
-                .map(|s| s.as_str())
-                .unwrap_or("");
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("missing scientific name for taxid {external_node_id}"),
+                    )
+                })?;
             name_data.extend_from_slice(name.as_bytes());
             name_data.push(0); // null terminator
         }
 
-        // Write to disk
-        let taxonomy = Taxonomy {
+        if internal_node_id as usize + 1 != node_count {
+            let id = self
+                .marked_nodes
+                .iter()
+                .find(|id| !external_id_map.contains_key(*id));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "taxid {} is missing or disconnected from the taxonomy root",
+                    id.copied().unwrap_or(0)
+                ),
+            ));
+        }
+        Ok(Taxonomy {
             nodes,
             name_data,
             rank_data,
             external_to_internal_id_map: HashMap::new(),
-            _mmap: None,
-        };
-        taxonomy.write_to_disk(filename)
+        })
     }
 }
 
@@ -276,7 +352,6 @@ pub struct Taxonomy {
     name_data: Vec<u8>,
     rank_data: Vec<u8>,
     external_to_internal_id_map: HashMap<u64, u64>,
-    _mmap: Option<MMapFile>,
 }
 
 impl Taxonomy {
@@ -284,9 +359,12 @@ impl Taxonomy {
     /// Exact port of C++ `Taxonomy::Init()`.
     pub fn from_file(filename: &str, memory_mapping: bool) -> io::Result<Self> {
         if memory_mapping {
-            Self::from_file_mmap(filename)
+            let map = MMapFile::open_read_only(filename)?;
+            Self::read_sections(map.as_slice(), map.filesize() as u64)
         } else {
-            Self::from_file_read(filename)
+            let file = crate::mmap_file::open_shared(filename)?;
+            let len = file.metadata()?.len();
+            Self::read_sections(BufReader::new(file), len)
         }
     }
 
@@ -297,105 +375,151 @@ impl Taxonomy {
         Self::from_file(filename, memory_mapping)
     }
 
-    /// Load taxonomy by streaming from the file into owned `Vec`s.
-    /// Verifies the `K2TAXDAT` magic and copies node array bytes into a properly
-    /// typed `Vec<TaxonomyNode>` (the on-disk layout matches `#[repr(C)]`).
-    fn from_file_read(filename: &str) -> io::Result<Self> {
-        let mut file = File::open(filename)?;
-
-        // Read and verify magic
-        let mut magic = vec![0u8; FILE_MAGIC.len()];
-        file.read_exact(&mut magic)?;
+    // Both paths decode the same on-disk fields into owned storage.
+    fn read_sections(mut input: impl Read, len: u64) -> io::Result<Self> {
+        fn word(input: &mut impl Read) -> io::Result<u64> {
+            let mut bytes = [0; 8];
+            input.read_exact(&mut bytes)?;
+            Ok(u64::from_le_bytes(bytes))
+        }
+        let mut magic = [0; 8];
+        input.read_exact(&mut magic)?;
         if magic != FILE_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("malformed taxonomy file {}", filename),
+                "invalid taxonomy signature",
             ));
         }
-
-        // Read header
-        let mut buf8 = [0u8; 8];
-        file.read_exact(&mut buf8)?;
-        let node_count = usize::from_le_bytes(buf8);
-        file.read_exact(&mut buf8)?;
-        let name_data_len = usize::from_le_bytes(buf8);
-        file.read_exact(&mut buf8)?;
-        let rank_data_len = usize::from_le_bytes(buf8);
-
-        // Read nodes
-        let mut node_bytes = vec![0u8; node_count * std::mem::size_of::<TaxonomyNode>()];
-        file.read_exact(&mut node_bytes)?;
-        let nodes = unsafe {
-            let mut nodes = vec![TaxonomyNode::default(); node_count];
-            std::ptr::copy_nonoverlapping(
-                node_bytes.as_ptr(),
-                nodes.as_mut_ptr() as *mut u8,
-                node_bytes.len(),
-            );
-            nodes
-        };
-
-        // Read name and rank data
-        let mut name_data = vec![0u8; name_data_len];
-        file.read_exact(&mut name_data)?;
-        let mut rank_data = vec![0u8; rank_data_len];
-        file.read_exact(&mut rank_data)?;
-
-        Ok(Taxonomy {
-            nodes,
-            name_data,
-            rank_data,
-            external_to_internal_id_map: HashMap::new(),
-            _mmap: None,
-        })
-    }
-
-    /// Load taxonomy via memory-mapping the file.
-    /// Holds the mmap alive in `_mmap` so the backing pages stay valid; node bytes
-    /// are still copied out into a `Vec<TaxonomyNode>` for safe access.
-    fn from_file_mmap(filename: &str) -> io::Result<Self> {
-        let mmap = MMapFile::open_read_only(filename)?;
-        let data = mmap.as_slice();
-
-        if data.len() < FILE_MAGIC.len() || &data[..FILE_MAGIC.len()] != FILE_MAGIC {
+        let invalid =
+            || io::Error::new(io::ErrorKind::InvalidData, "invalid taxonomy section size");
+        let mut size = || usize::try_from(word(&mut input)?).map_err(|_| invalid());
+        let count = size()?;
+        let names = size()?;
+        let ranks = size()?;
+        let required = count
+            .checked_mul(56)
+            .and_then(|n| n.checked_add(32))
+            .and_then(|n| n.checked_add(names))
+            .and_then(|n| n.checked_add(ranks))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(invalid)?;
+        if required as u64 > len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete taxonomy file",
+            ));
+        }
+        if count < 2 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("malformed taxonomy file {}", filename),
+                "taxonomy lacks root node",
             ));
         }
-
-        let mut offset = FILE_MAGIC.len();
-
-        let node_count = usize::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-        offset += 8;
-        let name_data_len = usize::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-        offset += 8;
-        let rank_data_len = usize::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-        offset += 8;
-
-        let node_size = std::mem::size_of::<TaxonomyNode>();
-        let nodes_bytes = &data[offset..offset + node_count * node_size];
-        let nodes = unsafe {
-            let mut nodes = vec![TaxonomyNode::default(); node_count];
-            std::ptr::copy_nonoverlapping(
-                nodes_bytes.as_ptr(),
-                nodes.as_mut_ptr() as *mut u8,
-                nodes_bytes.len(),
-            );
-            nodes
-        };
-        offset += node_count * node_size;
-
-        let name_data = data[offset..offset + name_data_len].to_vec();
-        offset += name_data_len;
-        let rank_data = data[offset..offset + rank_data_len].to_vec();
-
-        Ok(Taxonomy {
+        let mut nodes = Vec::new();
+        nodes
+            .try_reserve_exact(count)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        for _ in 0..count {
+            nodes.push(TaxonomyNode {
+                parent_id: word(&mut input)?,
+                first_child: word(&mut input)?,
+                child_count: word(&mut input)?,
+                name_offset: word(&mut input)?,
+                rank_offset: word(&mut input)?,
+                external_id: word(&mut input)?,
+                godparent_id: word(&mut input)?,
+            });
+        }
+        // Reports traverse child ranges and LCA walks parents. Check both
+        // directions before exposing the tree to those infallible queries.
+        let mut next_child = 2;
+        for (id, node) in nodes.iter().enumerate().skip(1) {
+            let end = next_child + node.child_count.min(count as u64) as usize;
+            if node.parent_id >= id as u64
+                || node.child_count > count as u64
+                || end > count
+                || (node.child_count != 0 && node.first_child != next_child as u64)
+                || nodes[next_child..end]
+                    .iter()
+                    .any(|child| child.parent_id != id as u64)
+                || node.name_offset >= names as u64
+                || node.rank_offset >= ranks as u64
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid taxonomy node {id}"),
+                ));
+            }
+            next_child = end;
+        }
+        if next_child != count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "disconnected taxonomy nodes",
+            ));
+        }
+        // Zero is the unclassified sentinel. Duplicate external IDs would
+        // silently redirect lookups when the reverse map is generated.
+        {
+            let mut ids = Vec::new();
+            ids.try_reserve_exact(count - 1)
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+            ids.extend(nodes[1..].iter().map(|n| n.external_id));
+            ids.sort_unstable();
+            if nodes[0].external_id != 0
+                || nodes[1].external_id != 1
+                || ids[0] == 0
+                || ids.windows(2).any(|w| w[0] == w[1])
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid or duplicate external taxonomy ID",
+                ));
+            }
+        }
+        let mut name_data = Vec::new();
+        let mut rank_data = Vec::new();
+        name_data
+            .try_reserve_exact(names)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        rank_data
+            .try_reserve_exact(ranks)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        name_data.resize(names, 0);
+        rank_data.resize(ranks, 0);
+        input.read_exact(&mut name_data)?;
+        input.read_exact(&mut rank_data)?;
+        // RC2 shares ranks but writes one NUL-terminated name per node
+        // in BFS order. Check each start against the preceding terminator
+        // so an alias or embedded NUL cannot silently change report labels.
+        let mut next_name = 0;
+        let mut terminators = memchr::memchr_iter(0, &name_data);
+        if std::str::from_utf8(&name_data).is_err()
+            || memchr::memchr3(b'\t', b'\r', b'\n', &name_data).is_some()
+            || std::str::from_utf8(&rank_data).is_err()
+            || rank_data.last() != Some(&0)
+            || nodes[1..].iter().any(|node| {
+                let Some(end) = terminators.next() else {
+                    return true;
+                };
+                let start = next_name;
+                next_name = end + 1;
+                node.name_offset != start as u64
+                    || start == end
+                    || (node.rank_offset != 0 && rank_data[node.rank_offset as usize - 1] != 0)
+            })
+            || next_name != names
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid taxonomy string table",
+            ));
+        }
+        Ok(Self {
             nodes,
             name_data,
             rank_data,
             external_to_internal_id_map: HashMap::new(),
-            _mmap: Some(mmap),
         })
     }
 
@@ -406,14 +530,19 @@ impl Taxonomy {
             name_data: Vec::new(),
             rank_data: Vec::new(),
             external_to_internal_id_map: HashMap::new(),
-            _mmap: None,
         }
     }
 
     /// Write taxonomy to binary file.
     /// Exact port of C++ `Taxonomy::WriteToDisk()`.
     pub fn write_to_disk(&self, filename: &str) -> io::Result<()> {
-        let mut file = File::create(filename)?;
+        if self.node_count() < 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "taxonomy lacks root node",
+            ));
+        }
+        let mut file = BufWriter::new(crate::utilities::create_output(filename)?);
 
         file.write_all(FILE_MAGIC)?;
 
@@ -424,19 +553,22 @@ impl Taxonomy {
         let rank_data_len = self.rank_data.len() as u64;
         file.write_all(&rank_data_len.to_le_bytes())?;
 
-        // Write nodes as raw bytes
-        let node_bytes = unsafe {
-            std::slice::from_raw_parts(
-                self.nodes.as_ptr() as *const u8,
-                self.nodes.len() * std::mem::size_of::<TaxonomyNode>(),
-            )
-        };
-        file.write_all(node_bytes)?;
-
+        for node in &self.nodes {
+            for field in [
+                node.parent_id,
+                node.first_child,
+                node.child_count,
+                node.name_offset,
+                node.rank_offset,
+                node.external_id,
+                node.godparent_id,
+            ] {
+                file.write_all(&field.to_le_bytes())?;
+            }
+        }
         file.write_all(&self.name_data)?;
         file.write_all(&self.rank_data)?;
-
-        Ok(())
+        file.flush()
     }
 
     /// Build the external-to-internal ID map.
@@ -504,11 +636,7 @@ impl Taxonomy {
     /// Ensure taxonomy data is in heap memory (not mmap-backed).
     /// Port of C++ `Taxonomy::MoveToMemory()`.
     /// No-op if already heap-backed (Rust always copies to Vec on load).
-    pub fn move_to_memory(&mut self) {
-        // In the Rust implementation, data is always owned in Vecs,
-        // so this is a no-op. The _mmap field is dropped when replaced.
-        self._mmap = None;
-    }
+    pub fn move_to_memory(&mut self) {}
 
     /// Access node by internal ID.
     pub fn node(&self, internal_id: u64) -> &TaxonomyNode {
@@ -587,13 +715,18 @@ pub fn get_lca(t: &Taxonomy, a: u64, b: u64) -> u64 {
     let internal_a = t.get_internal_id(a);
     let internal_b = t.get_internal_id(b);
     let internal_lca = t.lowest_common_ancestor(internal_a, internal_b);
-    t.nodes()[internal_lca as usize].external_id
+    t.nodes()
+        .get(internal_lca as usize)
+        .map_or(0, |node| node.external_id)
 }
 
 /// Return the external (NCBI) taxid of the parent of `taxid`. Returns the external
 /// id of node 0 (i.e. `0`) for the root, mirroring the C++ libtax helper.
 pub fn get_parent_id(t: &Taxonomy, taxid: u64) -> u64 {
     let internal_taxid = t.get_internal_id(taxid);
+    if internal_taxid == 0 {
+        return 0;
+    }
     let internal_parent = t.nodes()[internal_taxid as usize].parent_id;
     t.nodes()[internal_parent as usize].external_id
 }
@@ -613,22 +746,31 @@ pub fn get_internal_taxid(t: &Taxonomy, external_id: u64) -> u64 {
 /// Return the rank string (e.g. `"species"`, `"genus"`) for a node by NCBI taxid.
 pub fn get_rank(t: &Taxonomy, external_id: u64) -> &str {
     let internal_id = get_internal_taxid(t, external_id);
+    if internal_id == 0 {
+        return "";
+    }
     t.rank_at_offset(t.nodes()[internal_id as usize].rank_offset)
 }
 
 /// Return the scientific name string for a node by NCBI taxid.
 pub fn taxid_to_name(t: &Taxonomy, external_id: u64) -> &str {
     let internal_id = get_internal_taxid(t, external_id);
+    if internal_id == 0 {
+        return "";
+    }
     t.name_at_offset(t.nodes()[internal_id as usize].name_offset)
 }
 
 /// Number of direct children of the given NCBI taxid in the Kraken taxonomy tree.
 pub fn get_child_count(t: &Taxonomy, external_id: u64) -> u64 {
     let internal_id = get_internal_taxid(t, external_id);
+    if internal_id == 0 {
+        return 0;
+    }
     t.nodes()[internal_id as usize].child_count
 }
 
-/// Fill `child_taxids[0..num_children]` with the external IDs of `parent_taxid`'s
+/// Fill up to `num_children` available output slots with the external IDs of `parent_taxid`'s
 /// direct children. Children are stored in a contiguous block starting at
 /// `first_child`, so we just read consecutive nodes and project to `external_id`.
 pub fn get_child_taxids(
@@ -638,9 +780,13 @@ pub fn get_child_taxids(
     num_children: u64,
 ) {
     let internal_id = get_internal_taxid(t, parent_taxid);
-    for i in 0..num_children as usize {
-        let taxid = t.nodes()[internal_id as usize].first_child + i as u64;
-        child_taxids[i] = t.nodes()[taxid as usize].external_id;
+    if internal_id == 0 {
+        return;
+    }
+    let parent = t.node(internal_id);
+    let count = parent.child_count.min(num_children) as usize;
+    for (i, slot) in child_taxids.iter_mut().take(count).enumerate() {
+        *slot = t.node(parent.first_child + i as u64).external_id;
     }
 }
 
@@ -650,24 +796,9 @@ pub fn write_to_disk_libtax(t: &Taxonomy, filename: &str) -> io::Result<()> {
 }
 
 /// Parse a whitespace-separated `seqid<TAB>taxid` map file into `id_map`.
-/// Skips entries whose taxid is 0 or fails to parse, matching the C++ behavior
-/// used during database builds.
+/// Ignore zero IDs. Reject malformed rows before mutating the caller's map.
 pub fn read_id_to_taxon_map(id_map: &mut BTreeMap<String, u64>, filename: &str) -> io::Result<()> {
-    let map_file = BufReader::new(File::open(filename)?);
-    for line in map_file.lines() {
-        let line = line?;
-        let mut fields = line.split_whitespace();
-        let Some(seq_id) = fields.next() else {
-            continue;
-        };
-        let Some(taxid_text) = fields.next() else {
-            continue;
-        };
-        let taxid = taxid_text.parse::<u64>().unwrap_or(0);
-        if taxid != 0 {
-            id_map.insert(seq_id.to_string(), taxid);
-        }
-    }
+    id_map.extend(crate::build_db::read_id_to_taxon_map(filename)?);
     Ok(())
 }
 
@@ -680,6 +811,10 @@ pub fn generate_taxonomy_libtax(
     seqid2taxid: &str,
     taxon_filename: &str,
 ) -> io::Result<()> {
+    crate::utilities::check_output_paths(
+        &[nodes.into(), names.into(), seqid2taxid.into()],
+        &[taxon_filename],
+    )?;
     let mut ncbi_taxonomy = NCBITaxonomy::new(nodes, names)?;
     let mut id_map = BTreeMap::new();
     read_id_to_taxon_map(&mut id_map, seqid2taxid)?;
@@ -707,6 +842,174 @@ mod tests {
 
     /// Build a taxonomy from the test fixtures and verify it is byte-identical to the
     /// C++-generated `taxo.k2d` reference. Guards on-disk compatibility.
+    #[test]
+    fn incomplete_taxonomy_returns_errors_in_both_modes() {
+        let data = include_bytes!("../tests/reference/taxo.k2d");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for len in [0, 8, 31, 32, 55, data.len() - 1] {
+            std::fs::write(file.path(), &data[..len]).unwrap();
+            for mapped in [false, true] {
+                assert!(Taxonomy::from_file(file.path().to_str().unwrap(), mapped).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn scientific_names_cannot_split_report_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = dir.path().join("nodes.dmp");
+        let names = dir.path().join("names.dmp");
+        let binary = dir.path().join("taxo.k2d");
+        std::fs::write(&nodes, "1\t|\t1\t|\tno rank\t|\n").unwrap();
+        let reference = include_bytes!("../tests/reference/taxo.k2d");
+        let root = reference.windows(5).position(|w| w == b"root\0").unwrap();
+        for separator in ['\t', '\r', '\n'] {
+            std::fs::write(
+                &names,
+                format!("1\t|\tr{separator}ot\t|\t\t|\tscientific name\t|\n"),
+            )
+            .unwrap();
+            assert!(NCBITaxonomy::new(nodes.to_str().unwrap(), names.to_str().unwrap()).is_err());
+            let mut data = *reference;
+            data[root + 1] = separator as u8;
+            std::fs::write(&binary, data).unwrap();
+            for mapped in [false, true] {
+                assert!(Taxonomy::from_file(binary.to_str().unwrap(), mapped).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn scientific_names_are_unique_per_dump_and_first_partition_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = dir.path().join("nodes.dmp");
+        let names = dir.path().join("names.dmp");
+        let nodes = nodes.to_str().unwrap();
+        let names = names.to_str().unwrap();
+        std::fs::write(nodes, "1\t|\t1\t|\tno rank\t|\n").unwrap();
+        let row = |name| format!("1\t|\t{name}\t|\t\t|\tscientific name\t|\n");
+        let a = row("first");
+        let b = row("other");
+        std::fs::write(names, format!("{a}{b}")).unwrap();
+        assert!(NCBITaxonomy::new(nodes, names).is_err());
+        std::fs::write(names, format!("{a}{a}")).unwrap();
+        let mut tax = NCBITaxonomy::new(nodes, names).unwrap();
+        std::fs::write(names, format!("{b}{b}")).unwrap();
+        tax.extend_dump(nodes, names).unwrap();
+        assert_eq!(tax.name_map[&1], "first");
+        std::fs::write(names, format!("{b}{a}")).unwrap();
+        assert!(tax.extend_dump(nodes, names).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_dumps_and_disconnected_taxids() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = dir.path().join("nodes.dmp");
+        let names = dir.path().join("names.dmp");
+        let load = || NCBITaxonomy::new(nodes.to_str().unwrap(), names.to_str().unwrap());
+        std::fs::write(&names, "0\t|\troot\t|\t\t|\tscientific name\t|\n").unwrap();
+        std::fs::write(&nodes, "bad\n").unwrap();
+        assert!(load().is_err());
+        std::fs::write(&nodes, "1\t|\t1\t|\tno rank\t|\n").unwrap();
+        assert!(load().is_err());
+        std::fs::write(&names, "1\t|\troot\t|\t\t|\tscientific name\t|\n").unwrap();
+        let mut tax = load().unwrap();
+        tax.mark_node(2);
+        assert!(tax.to_kraken_taxonomy().is_err());
+        std::fs::write(&nodes, "1\t|\t1\t|\tno rank\t|\n2\t|\t1\t|\tspecies\t|\n").unwrap();
+        let mut tax = load().unwrap();
+        tax.mark_node(2);
+        let out = dir.path().join("taxo.k2d");
+        std::fs::write(&out, b"old").unwrap();
+        let error = tax
+            .convert_to_kraken_taxonomy(out.to_str().unwrap())
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing scientific name for taxid 2"));
+        assert_eq!(std::fs::read(out).unwrap(), b"old");
+        tax.name_map.insert(2, "   ".to_owned());
+        assert!(tax.to_kraken_taxonomy().is_err());
+    }
+
+    #[test]
+    fn empty_taxonomy_cannot_replace_existing_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        std::fs::write(path, b"old").unwrap();
+        assert_eq!(
+            Taxonomy::new().write_to_disk(path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn taxonomy_writer_respects_active_mapping() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let data = include_bytes!("../tests/reference/taxo.k2d");
+        std::fs::write(file.path(), data).unwrap();
+        let path = file.path().to_str().unwrap();
+        let mapping = MMapFile::open_read_only(path).unwrap();
+        let tax = Taxonomy::from_file(path, true).unwrap();
+        assert!(tax.write_to_disk(path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), data);
+        drop(mapping);
+        tax.write_to_disk(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_taxonomy_labels_and_external_ids() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let reference = include_bytes!("../tests/reference/taxo.k2d");
+        for (offset, value) in [
+            (32 + 40, 9),
+            (32 + 112 + 40, 0),
+            (32 + 112 + 40, 1),
+            (32 + 56 + 24, 1),
+            (32 + 112 + 24, 0), // second node cannot reuse root's name
+            (32 + 56 + 32, 1),
+            (reference.len() - 1, 1),
+        ] {
+            let mut data = *reference;
+            if offset == reference.len() - 1 {
+                data[offset] = value;
+            } else {
+                data[offset..offset + 8].copy_from_slice(&u64::from(value).to_le_bytes());
+            }
+            std::fs::write(file.path(), data).unwrap();
+            for mapped in [false, true] {
+                assert!(Taxonomy::from_file(file.path().to_str().unwrap(), mapped).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_nul_cannot_shorten_a_binary_name() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut data = *include_bytes!("../tests/reference/taxo.k2d");
+        let root = data.windows(5).position(|w| w == b"root\0").unwrap();
+        data[root + 2] = 0;
+        std::fs::write(file.path(), data).unwrap();
+        for mapped in [false, true] {
+            assert!(Taxonomy::from_file(file.path().to_str().unwrap(), mapped).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_tree_links() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for offset in [32 + 56 + 8, 32 + 56 + 16, 32 + 112] {
+            let mut data = *include_bytes!("../tests/reference/taxo.k2d");
+            data[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            std::fs::write(file.path(), data).unwrap();
+            for mapped in [false, true] {
+                assert!(Taxonomy::from_file(file.path().to_str().unwrap(), mapped).is_err());
+            }
+        }
+    }
+
     #[test]
     fn test_taxonomy_roundtrip_matches_reference() {
         // Compare against C++-generated reference file
@@ -821,6 +1124,27 @@ mod tests {
         let _ = get_child_count(&tax, 1);
     }
 
+    #[test]
+    fn libtax_handles_missing_ids_and_partial_child_buffers() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/reference/taxo.k2d");
+        let tax = init_taxonomy(path).unwrap();
+        for tree in [&tax, &Taxonomy::new()] {
+            assert_eq!(taxid_to_name(tree, u64::MAX), "");
+            assert_eq!(get_rank(tree, u64::MAX), "");
+            assert_eq!(get_parent_id(tree, u64::MAX), 0);
+            assert_eq!(get_child_count(tree, u64::MAX), 0);
+            assert_eq!(get_lca(tree, u64::MAX, u64::MAX), 0);
+        }
+        let count = get_child_count(&tax, 1);
+        assert!(count > 0);
+        let mut children = vec![0; count as usize + 1];
+        get_child_taxids(&tax, 1, &mut children, count + 1);
+        assert_eq!(children[count as usize], 0);
+        let mut first = [0];
+        get_child_taxids(&tax, 1, &mut first, count + 1);
+        assert_eq!(first[0], children[0]);
+    }
+
     /// Verify the seqid-to-taxid map parser (including the zero-taxid skip) and the
     /// `get_child_taxids` walker over a node's contiguous child block.
     #[test]
@@ -834,6 +1158,9 @@ mod tests {
         assert_eq!(id_map.get("seq1"), Some(&10));
         assert!(!id_map.contains_key("seq2"));
         assert_eq!(id_map.get("seq3"), Some(&20));
+        std::fs::write(&map_path, "seq4\t22\nseq5\tbroken\n").unwrap();
+        assert!(read_id_to_taxon_map(&mut id_map, map_path.to_str().unwrap()).is_err());
+        assert!(!id_map.contains_key("seq4"));
 
         let ref_path = format!("{}/tests/reference/taxo.k2d", env!("CARGO_MANIFEST_DIR"));
         if !std::path::Path::new(&ref_path).exists() {

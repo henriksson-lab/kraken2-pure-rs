@@ -5,21 +5,16 @@
 //! into standard FASTA format with optional taxid annotations.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::Path;
 
 /// 2-bit nucleotide decoding table (BLAST uses NCBI2na encoding).
-const NCBI2NA_DECODE: [u8; 4] = [b'A', b'C', b'G', b'T'];
+const NCBI2NA_DECODE: [u8; 4] = *b"ACGT";
 
 /// 4-bit nucleotide decoding table (NCBI4na encoding for ambiguities).
 #[allow(dead_code)]
-const NCBI4NA_DECODE: [u8; 16] = [
-    b'-', b'A', b'C', b'M', b'G', b'R', b'S', b'V', b'T', b'W', b'Y', b'H', b'K', b'D', b'B', b'N',
-];
-const MASK2DNA: [u8; 17] = [
-    b'?', b'A', b'C', b'M', b'G', b'R', b'S', b'V', b'T', b'W', b'Y', b'H', b'K', b'D', b'B', b'N',
-    b'N',
-];
+const NCBI4NA_DECODE: [u8; 16] = *b"-ACMGRSVTWYHKDBN";
+const MASK2DNA: [u8; 17] = *b"?ACMGRSVTWYHKDBNN";
 
 #[derive(Debug, Clone, Default)]
 struct BlastString {
@@ -169,7 +164,7 @@ struct PdbSeqId {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SeqId {
     obj_id: ObjectId,
-    int_id: Integer,
+    int_id: u64,
     db_tag_id: DbTag,
     pat_id: PatentSeqId,
     pdb_id: PdbSeqId,
@@ -191,6 +186,7 @@ struct BlastDefline {
 /// Count the number of leading zero bits in `x` (Hacker's Delight).
 ///
 /// Returns 32 when `x == 0`. Ported from `nlz` in `blast_utils.c`.
+#[cfg(test)]
 fn nlz(mut x: u32) -> u32 {
     if x == 0 {
         return 32;
@@ -216,10 +212,10 @@ fn nlz(mut x: u32) -> u32 {
     n - (x >> 31)
 }
 
-/// Round `n` up to the next power of two using [`nlz`].
+/// Round up to a power of two when representable, otherwise use the exact size.
 /// Ported from `next_power_of_2` in `blast_utils.c`.
 fn next_power_of_2(n: u32) -> u32 {
-    1u32 << (32 - nlz(n.wrapping_sub(1)))
+    n.checked_next_power_of_two().unwrap_or(n)
 }
 
 /// Grow `data` so that it can hold `new_size` elements of `element_size`
@@ -231,7 +227,7 @@ fn alloc_memory(data: &mut Vec<u8>, element_size: u32, old_size: u32, new_size: 
     }
 }
 
-/// Read up to `element_size * buffer_len` bytes from `reader` into
+/// Read exactly `element_size * buffer_len` bytes from `reader` into
 /// `buffer`. Returns the number of full elements read. Ports
 /// `read_into_buffer` from `blast_utils.c` (a thin `fread` wrapper).
 fn read_into_buffer<R: Read>(
@@ -241,8 +237,8 @@ fn read_into_buffer<R: Read>(
     buffer_len: u32,
 ) -> io::Result<u32> {
     let bytes_to_read = (element_size * buffer_len) as usize;
-    let bytes_read = reader.read(&mut buffer[..bytes_to_read])?;
-    Ok((bytes_read / element_size as usize) as u32)
+    reader.read_exact(&mut buffer[..bytes_to_read])?;
+    Ok(buffer_len)
 }
 
 /// Construct an empty `BlastString`. Ports `init_string` from
@@ -453,18 +449,16 @@ fn u64_to_amb64(n: u64) -> Amb64 {
     }
 }
 
-/// Read a big-endian 32-bit integer (BLAST stores everything in network
-/// byte order). Ports `read_int` from `blast_to_fasta.c`.
+/// Read a big-endian 32-bit integer. Ports `read_int` from `blast_to_fasta.c`.
 fn read_int(file: &mut File) -> io::Result<u32> {
     read_be_u32(file)
 }
 
-/// Read a big-endian 64-bit integer and truncate to `u32` (matching the
-/// C return type). Ports `read_long` from `blast_to_fasta.c`.
-fn read_long(file: &mut File) -> io::Result<u32> {
+/// NCBI writes the volume length with WriteInt8LE in both index versions.
+fn read_volume_length(file: &mut File) -> io::Result<u64> {
     let mut buf = [0u8; 8];
     file.read_exact(&mut buf)?;
-    Ok(u64::from_be_bytes(buf) as u32)
+    Ok(u64::from_le_bytes(buf))
 }
 
 /// Read a fixed-length array of `element_size * length` bytes into a
@@ -477,6 +471,10 @@ fn read_array(file: &mut File, element_size: u32, length: u32) -> io::Result<Vec
     Ok(array)
 }
 
+fn invalid_blast(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 /// Open `filename` for reading. Ports `open_file` from `blast_utils.c`
 /// (with the C `errx`-on-failure behaviour replaced by an `io::Error`).
 fn open_file(filename: &str) -> io::Result<File> {
@@ -487,6 +485,15 @@ fn open_file(filename: &str) -> io::Result<File> {
 /// index file. Ports `read_string` from `blast_to_fasta.c`.
 fn read_string(file: &mut File) -> io::Result<BlastString> {
     let len = read_int(file)?;
+    if u64::from(len)
+        > file
+            .metadata()?
+            .len()
+            .saturating_sub(file.stream_position()?)
+        || len >= u32::MAX - 1
+    {
+        return Err(invalid_blast("invalid BLAST index string length"));
+    }
     let mut string = init_string();
     string_reserve(&mut string, len + 1);
     file.read_exact(&mut string.string[..len as usize])?;
@@ -523,18 +530,40 @@ fn init_idx_data(filename: &str) -> io::Result<BlastIdxData> {
 fn read_idx_data(idx_data: &mut BlastIdxData) -> io::Result<()> {
     idx_data.fmt_version = read_int(&mut idx_data.idx_file)?;
     idx_data.db_seq_type = read_int(&mut idx_data.idx_file)?;
-    idx_data.volume = read_int(&mut idx_data.idx_file)?;
+    match idx_data.fmt_version {
+        4 => {}
+        5 => idx_data.volume = read_int(&mut idx_data.idx_file)?,
+        _ => return Err(invalid_blast("unsupported BLAST index version")),
+    }
     idx_data.title = read_string(&mut idx_data.idx_file)?;
-    idx_data.lmdb_file = read_string(&mut idx_data.idx_file)?;
+    if idx_data.fmt_version == 5 {
+        idx_data.lmdb_file = read_string(&mut idx_data.idx_file)?;
+    }
     idx_data.date = read_string(&mut idx_data.idx_file)?;
     idx_data.num_oids = read_int(&mut idx_data.idx_file)?;
-    idx_data.vol_len = read_long(&mut idx_data.idx_file)? as u64;
+    idx_data.vol_len = read_volume_length(&mut idx_data.idx_file)?;
     idx_data.max_seq_len = read_int(&mut idx_data.idx_file)?;
 
-    let array_bytes = 4 * (idx_data.num_oids + 1);
+    let protein = idx_data.db_seq_type == 1;
+    let array_bytes = idx_data
+        .num_oids
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| invalid_blast("too many BLAST offset entries"))?;
+    if idx_data
+        .idx_file
+        .metadata()?
+        .len()
+        .saturating_sub(idx_data.idx_file.stream_position()?)
+        < u64::from(array_bytes) * if protein { 2 } else { 3 }
+    {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
     idx_data.hdr_arr = read_array(&mut idx_data.idx_file, 1, array_bytes)?;
     idx_data.seq_arr = read_array(&mut idx_data.idx_file, 1, array_bytes)?;
-    idx_data.amb_arr = read_array(&mut idx_data.idx_file, 1, array_bytes)?;
+    if !protein {
+        idx_data.amb_arr = read_array(&mut idx_data.idx_file, 1, array_bytes)?;
+    }
     Ok(())
 }
 
@@ -565,12 +594,24 @@ fn set_offset(offsets: &mut [u8], index: u32, value: u32) {
     offsets[start..start + 4].copy_from_slice(&value.to_be_bytes());
 }
 
+// The writer pads the index date, but the last header and sequence
+// offsets include every byte in their respective data files.
+fn check_volume_end(file: &File, end: u64) -> io::Result<()> {
+    match file.metadata()?.len().cmp(&end) {
+        std::cmp::Ordering::Less => Err(io::ErrorKind::UnexpectedEof.into()),
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Greater => Err(invalid_blast("unindexed trailing BLAST data")),
+    }
+}
+
 /// Open the BLAST ASN.1 header file (`.nhr`/`.phr`) and construct an
 /// [`Asn1Data`] cursor pre-populated with the per-OID block lengths.
 /// Ports `init_asn1` from `blast_defline.c`.
 fn init_asn1(filename: &str, block_lens: &[u32], num_oids: u32) -> io::Result<Asn1Data> {
+    let asn1_file = open_file(filename)?;
+    check_volume_end(&asn1_file, block_lens.iter().map(|&n| u64::from(n)).sum())?;
     Ok(Asn1Data {
-        asn1_file: open_file(filename)?,
+        asn1_file,
         buffer: Vec::new(),
         buf_len: 0,
         buf_cap: 0,
@@ -623,15 +664,10 @@ fn load_more_data(asn1_data: &mut Asn1Data) -> io::Result<usize> {
     Ok(block_len)
 }
 
-/// Consume and return the next byte from the ASN.1 cursor, lazily
-/// loading more data when the buffer is exhausted. Ports
+/// Consume one byte within this OID, never borrowing from the next record. Ports
 /// `asn1_get_byte` from `blast_defline.c`.
 fn asn1_get_byte(asn1_data: &mut Asn1Data) -> io::Result<u8> {
-    if asn1_data.curr_pos == asn1_data.buf_len {
-        load_more_data(asn1_data)?;
-    }
-
-    let byte = asn1_data.buffer[asn1_data.curr_pos];
+    let byte = asn1_peek_byte(asn1_data)?;
     asn1_data.curr_pos += 1;
     Ok(byte)
 }
@@ -642,46 +678,34 @@ fn asn1_backtrack(asn1_data: &mut Asn1Data) {
     asn1_data.curr_pos -= 1;
 }
 
-/// Look at the next byte without consuming it, loading more data if
-/// needed. Ports `asn1_peek_byte` from `blast_defline.c`.
+/// Look at the next byte without consuming it. Ports `asn1_peek_byte` from `blast_defline.c`.
 fn asn1_peek_byte(asn1_data: &mut Asn1Data) -> io::Result<u8> {
-    if asn1_data.curr_pos == asn1_data.buf_len {
-        load_more_data(asn1_data)?;
+    if asn1_data.curr_pos >= asn1_data.buf_len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
-
     Ok(asn1_data.buffer[asn1_data.curr_pos])
 }
 
-/// Consume an ASN.1 SEQUENCE start marker (tag `0x30`, indefinite
-/// length `0x80`). Returns `true` if a sequence was successfully
-/// entered. Ports `asn1_sequence_start` from `blast_defline.c`.
-fn asn1_sequence_start(asn1_data: &mut Asn1Data) -> io::Result<bool> {
-    if asn1_peek_byte(asn1_data)? != 0x30 {
-        return Ok(false);
+/// The BLAST header format uses indefinite lengths for constructed values.
+fn asn1_sequence_start(asn1_data: &mut Asn1Data) -> io::Result<()> {
+    if asn1_get_byte(asn1_data)? != 0x30 || asn1_get_byte(asn1_data)? != 0x80 {
+        return Err(invalid_blast("expected indefinite-length ASN.1 SEQUENCE"));
     }
-
-    let _tag = asn1_get_byte(asn1_data)?;
-    let len = asn1_get_byte(asn1_data)?;
-    Ok(len == 0x80)
+    Ok(())
 }
 
-/// Consume the two NUL octets that terminate an indefinite-length ASN.1
-/// tag. Returns `true` if the end marker was actually present. Ports
-/// `asn1_indefinite_tag_end` from `blast_defline.c`.
-fn asn1_indefinite_tag_end(asn1_data: &mut Asn1Data) -> io::Result<bool> {
-    let null_octet1 = asn1_get_byte(asn1_data)?;
-    let null_octet2 = asn1_get_byte(asn1_data)?;
-    Ok(null_octet1 == 0 && null_octet2 == 0)
+fn asn1_indefinite_tag_end(asn1_data: &mut Asn1Data) -> io::Result<()> {
+    if asn1_get_byte(asn1_data)? != 0 || asn1_get_byte(asn1_data)? != 0 {
+        return Err(invalid_blast("expected ASN.1 end marker"));
+    }
+    Ok(())
 }
 
-/// Peek for an end-of-sequence marker without permanently consuming it
-/// (used by loop conditions in defline parsing). Ports
-/// `asn1_is_end_of_sequence` from `blast_defline.c`.
 fn asn1_is_end_of_sequence(asn1_data: &mut Asn1Data) -> io::Result<bool> {
-    let end = asn1_indefinite_tag_end(asn1_data)?;
+    let first = asn1_get_byte(asn1_data)?;
+    let second = asn1_peek_byte(asn1_data)?;
     asn1_backtrack(asn1_data);
-    asn1_backtrack(asn1_data);
-    Ok(end)
+    Ok(first == 0 && second == 0)
 }
 
 /// Decode an ASN.1 `VisibleString` (tag `0x1A`) into `string`.
@@ -695,20 +719,24 @@ fn asn1_get_visible_string(
 ) -> io::Result<u32> {
     let mut str_len = 0u32;
     let tag = asn1_get_byte(asn1_data)?;
-    debug_assert_eq!(tag, 0x1A);
-    let mut octets = u32::from(asn1_get_byte(asn1_data)?);
+    if tag != 0x1A {
+        return Err(invalid_blast("expected ASN.1 VisibleString"));
+    }
+    let octets = u32::from(asn1_get_byte(asn1_data)?);
 
     if (octets & 0x80) == 0x80 {
         let num_octets = octets & (0x80 - 1);
-        for j in 0..num_octets {
-            octets = u32::from(asn1_get_byte(asn1_data)?);
-            str_len = (str_len << (j * 8)) | octets;
+        if !(1..=4).contains(&num_octets) {
+            return Err(invalid_blast("invalid ASN.1 string length"));
+        }
+        for _ in 0..num_octets {
+            str_len = (str_len << 8) | u32::from(asn1_get_byte(asn1_data)?);
         }
     } else {
         str_len = octets;
     }
-    if (asn1_data.curr_pos + str_len as usize) > asn1_data.buf_len {
-        load_more_data(asn1_data)?;
+    if str_len as usize > asn1_data.buf_len - asn1_data.curr_pos {
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
 
     let start = asn1_data.curr_pos;
@@ -721,19 +749,25 @@ fn asn1_get_visible_string(
 
 /// Decode an ASN.1 INTEGER (tag `0x02`) into `num`. The integer's
 /// length is given by the byte following the tag; we accumulate the
-/// big-endian bytes into a `u32`. Ports `asn1_get_integer` from
+/// big-endian bytes with checked arithmetic. GI identifiers can exceed 32 bits. Ports `asn1_get_integer` from
 /// `blast_defline.c`.
-fn asn1_get_integer(asn1_data: &mut Asn1Data, num: &mut Integer) -> io::Result<i32> {
+fn asn1_get_integer<T: TryFrom<u64>>(asn1_data: &mut Asn1Data, num: &mut T) -> io::Result<i32> {
     let tag = asn1_get_byte(asn1_data)?;
-    debug_assert_eq!(tag, 0x02);
-
-    let int_len = u32::from(asn1_get_byte(asn1_data)?);
-    let mut value = u32::from(asn1_get_byte(asn1_data)?);
-    for _ in 1..int_len {
-        value = (value << 8) + u32::from(asn1_get_byte(asn1_data)?);
+    if tag != 0x02 {
+        return Err(invalid_blast("expected ASN.1 INTEGER"));
     }
 
-    *num = value;
+    let int_len = u32::from(asn1_get_byte(asn1_data)?);
+    if int_len == 0 || int_len >= 128 {
+        return Err(invalid_blast("invalid ASN.1 INTEGER length"));
+    }
+    let overflow = || invalid_blast("ASN.1 INTEGER out of range");
+    let mut value = 0u64;
+    for _ in 0..int_len {
+        value = value.checked_mul(256).ok_or_else(overflow)? + u64::from(asn1_get_byte(asn1_data)?);
+    }
+
+    *num = T::try_from(value).map_err(|_| overflow())?;
     Ok(1)
 }
 
@@ -742,7 +776,9 @@ fn asn1_get_integer(asn1_data: &mut Asn1Data, num: &mut Integer) -> io::Result<i
 /// `get_explicit_tag` from `blast_defline.c`.
 fn get_explicit_tag(asn1_data: &mut Asn1Data) -> io::Result<u8> {
     let field_no = asn1_get_byte(asn1_data)?;
-    let _ = asn1_get_byte(asn1_data)?;
+    if field_no & 0xE0 != 0xA0 || asn1_get_byte(asn1_data)? != 0x80 {
+        return Err(invalid_blast("invalid explicit ASN.1 tag"));
+    }
     Ok(field_no)
 }
 
@@ -758,7 +794,7 @@ fn asn1_get_optional_visible_string_field(
     if asn1_peek_byte(asn1_data)? == field_tag {
         let _ = get_explicit_tag(asn1_data)?;
         let _ = asn1_get_visible_string(asn1_data, destination)?;
-        let _ = asn1_indefinite_tag_end(asn1_data)?;
+        asn1_indefinite_tag_end(asn1_data)?;
     }
     Ok(())
 }
@@ -774,7 +810,7 @@ fn asn1_get_optional_integer_field(
     if asn1_peek_byte(asn1_data)? == field_tag {
         let _ = get_explicit_tag(asn1_data)?;
         let _ = asn1_get_integer(asn1_data, destination)?;
-        let _ = asn1_indefinite_tag_end(asn1_data)?;
+        asn1_indefinite_tag_end(asn1_data)?;
     }
     Ok(())
 }
@@ -787,7 +823,7 @@ fn asn1_get_mandatory_integer_field(
 ) -> io::Result<()> {
     let _ = get_explicit_tag(asn1_data)?;
     let _ = asn1_get_integer(asn1_data, destination)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
     Ok(())
 }
 
@@ -800,7 +836,7 @@ fn asn1_get_mandatory_visible_string_field(
 ) -> io::Result<()> {
     let _ = get_explicit_tag(asn1_data)?;
     let _ = asn1_get_visible_string(asn1_data, destination)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
     Ok(())
 }
 
@@ -814,7 +850,7 @@ fn get_date(asn1_data: &mut Asn1Data, d: &mut Date) -> io::Result<i32> {
         d.date_type = 1;
     } else {
         let _ = get_explicit_tag(asn1_data)?;
-        let _ = asn1_sequence_start(asn1_data)?;
+        asn1_sequence_start(asn1_data)?;
         asn1_get_mandatory_integer_field(asn1_data, &mut d.std.year)?;
         asn1_get_optional_integer_field(asn1_data, 0xA1, &mut d.std.month)?;
         asn1_get_optional_integer_field(asn1_data, 0xA2, &mut d.std.day)?;
@@ -822,8 +858,8 @@ fn get_date(asn1_data: &mut Asn1Data, d: &mut Date) -> io::Result<i32> {
         asn1_get_optional_integer_field(asn1_data, 0xA4, &mut d.std.hour)?;
         asn1_get_optional_integer_field(asn1_data, 0xA5, &mut d.std.minute)?;
         asn1_get_optional_integer_field(asn1_data, 0xA6, &mut d.std.second)?;
-        let _ = asn1_indefinite_tag_end(asn1_data)?;
-        let _ = asn1_indefinite_tag_end(asn1_data)?;
+        asn1_indefinite_tag_end(asn1_data)?;
+        asn1_indefinite_tag_end(asn1_data)?;
         d.date_type = 2;
     }
 
@@ -835,10 +871,10 @@ fn get_date(asn1_data: &mut Asn1Data, d: &mut Date) -> io::Result<i32> {
 fn get_db_tag(asn1_data: &mut Asn1Data, tag: &mut DbTag) -> io::Result<i32> {
     *tag = DbTag::default();
 
-    let _ = asn1_sequence_start(asn1_data)?;
+    asn1_sequence_start(asn1_data)?;
     asn1_get_mandatory_visible_string_field(asn1_data, &mut tag.db)?;
     let _ = get_object_id(asn1_data, &mut tag.tag)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -849,16 +885,16 @@ fn get_db_tag(asn1_data: &mut Asn1Data, tag: &mut DbTag) -> io::Result<i32> {
 fn get_pdb_seq_id(asn1_data: &mut Asn1Data, seqid: &mut PdbSeqId) -> io::Result<i32> {
     *seqid = PdbSeqId::default();
 
-    let _ = asn1_sequence_start(asn1_data)?;
+    asn1_sequence_start(asn1_data)?;
     asn1_get_mandatory_visible_string_field(asn1_data, &mut seqid.mol)?;
     asn1_get_optional_integer_field(asn1_data, 0xA1, &mut seqid.chain)?;
     if asn1_peek_byte(asn1_data)? == 0xA2 {
         let _ = get_explicit_tag(asn1_data)?;
         let _ = get_date(asn1_data, &mut seqid.rel)?;
-        let _ = asn1_indefinite_tag_end(asn1_data)?;
+        asn1_indefinite_tag_end(asn1_data)?;
     }
     asn1_get_optional_visible_string_field(asn1_data, 0xA3, &mut seqid.chain_id)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -868,11 +904,11 @@ fn get_pdb_seq_id(asn1_data: &mut Asn1Data, seqid: &mut PdbSeqId) -> io::Result<
 fn get_gi_import_id(asn1_data: &mut Asn1Data, seqid: &mut GiImportId) -> io::Result<i32> {
     *seqid = GiImportId::default();
 
-    let _ = asn1_sequence_start(asn1_data)?;
+    asn1_sequence_start(asn1_data)?;
     asn1_get_mandatory_integer_field(asn1_data, &mut seqid.id)?;
     asn1_get_optional_visible_string_field(asn1_data, 0xA1, &mut seqid.db)?;
     asn1_get_optional_visible_string_field(asn1_data, 0xA2, &mut seqid.release)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -882,12 +918,12 @@ fn get_gi_import_id(asn1_data: &mut Asn1Data, seqid: &mut GiImportId) -> io::Res
 fn get_text_seq_id(asn1_data: &mut Asn1Data, seqid: &mut TextSeqId) -> io::Result<i32> {
     *seqid = TextSeqId::default();
 
-    let _ = asn1_sequence_start(asn1_data)?;
+    asn1_sequence_start(asn1_data)?;
     asn1_get_optional_visible_string_field(asn1_data, 0xA0, &mut seqid.name)?;
     asn1_get_optional_visible_string_field(asn1_data, 0xA1, &mut seqid.acc)?;
     asn1_get_optional_visible_string_field(asn1_data, 0xA2, &mut seqid.rel)?;
     asn1_get_optional_integer_field(asn1_data, 0xA3, &mut seqid.ver)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -897,10 +933,19 @@ fn get_text_seq_id(asn1_data: &mut Asn1Data, seqid: &mut TextSeqId) -> io::Resul
 fn get_patent_seq_id(asn1_data: &mut Asn1Data, seqid: &mut PatentSeqId) -> io::Result<i32> {
     *seqid = PatentSeqId::default();
 
-    let _ = asn1_sequence_start(asn1_data)?;
+    asn1_sequence_start(asn1_data)?;
     asn1_get_mandatory_integer_field(asn1_data, &mut seqid.seqid)?;
-    let _ = get_id_pat(asn1_data, &mut seqid.cit)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    // The citation has an explicit [1] wrapper. Also accept the bare
+    // sequence handled by the original converter.
+    let wrapped = asn1_peek_byte(asn1_data)? == 0xA1;
+    if wrapped {
+        get_explicit_tag(asn1_data)?;
+    }
+    get_id_pat(asn1_data, &mut seqid.cit)?;
+    if wrapped {
+        asn1_indefinite_tag_end(asn1_data)?;
+    }
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -919,7 +964,7 @@ fn get_object_id(asn1_data: &mut Asn1Data, id: &mut ObjectId) -> io::Result<i32>
         asn1_get_mandatory_visible_string_field(asn1_data, &mut id.str_value)?;
         id.id_type = 2;
     }
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -930,17 +975,38 @@ fn get_object_id(asn1_data: &mut Asn1Data, id: &mut ObjectId) -> io::Result<i32>
 fn get_id_pat(asn1_data: &mut Asn1Data, id: &mut IdPat) -> io::Result<i32> {
     *id = IdPat::default();
 
-    let _ = asn1_sequence_start(asn1_data)?;
+    asn1_sequence_start(asn1_data)?;
     asn1_get_optional_visible_string_field(asn1_data, 0xA0, &mut id.country)?;
-    if asn1_peek_byte(asn1_data)? == 0xA1 {
-        asn1_get_mandatory_visible_string_field(asn1_data, &mut id.number)?;
-        id.doc_number_type = 1;
+    let tag = get_explicit_tag(asn1_data)?;
+    // The number may be a nested CHOICE or a direct VisibleString.
+    let nested = asn1_peek_byte(asn1_data)? != 0x1A;
+    let choice = if nested && tag == 0xA1 {
+        get_explicit_tag(asn1_data)?
     } else {
-        asn1_get_mandatory_visible_string_field(asn1_data, &mut id.app_number)?;
-        id.doc_number_type = 2;
+        match tag {
+            0xA1 => 0xA0,
+            0xA2 => 0xA1,
+            _ => return Err(invalid_blast("invalid patent number tag")),
+        }
+    };
+    match choice {
+        0xA0 => {
+            asn1_get_visible_string(asn1_data, &mut id.number)?;
+            id.doc_number_type = 1;
+        }
+        0xA1 => {
+            asn1_get_visible_string(asn1_data, &mut id.app_number)?;
+            id.doc_number_type = 2;
+        }
+        _ => return Err(invalid_blast("invalid patent number choice")),
     }
+    if nested {
+        asn1_indefinite_tag_end(asn1_data)?;
+    }
+    asn1_indefinite_tag_end(asn1_data)?;
+    asn1_get_optional_visible_string_field(asn1_data, 0xA2, &mut id.doc_type)?;
     asn1_get_optional_visible_string_field(asn1_data, 0xA3, &mut id.doc_type)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -960,115 +1026,115 @@ fn get_seq_id(asn1_data: &mut Asn1Data, seqid: &mut SeqId) -> io::Result<i32> {
         0xA1 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = asn1_get_integer(asn1_data, &mut seqid.int_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_GIBBSQ;
         }
         0xA2 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = asn1_get_integer(asn1_data, &mut seqid.int_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_GIBBMT;
         }
         0xA3 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_gi_import_id(asn1_data, &mut seqid.giim_id)?;
             seqid.seq_id_type = SEQ_GIIM;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
         }
         0xA4 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
             seqid.seq_id_type = SEQ_GENBANK;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
         }
         0xA5 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
             seqid.seq_id_type = SEQ_EMBL;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
         }
         0xA6 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
             seqid.seq_id_type = SEQ_PIR;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
         }
         0xA7 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
             seqid.seq_id_type = SEQ_SWISSPROT;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
         }
         0xA8 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_patent_seq_id(asn1_data, &mut seqid.pat_id)?;
             seqid.seq_id_type = SEQ_PATENT;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
         }
         0xA9 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
             seqid.seq_id_type = SEQ_OTHER;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
         }
         0xAA => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_db_tag(asn1_data, &mut seqid.db_tag_id)?;
             seqid.seq_id_type = SEQ_GENERAL;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
         }
         0xAB => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = asn1_get_integer(asn1_data, &mut seqid.int_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_GI;
         }
         0xAC => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_DDBJ;
         }
         0xAD => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_PRF;
         }
         0xAE => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_pdb_seq_id(asn1_data, &mut seqid.pdb_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_PDB;
         }
         0xAF => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_TPG;
         }
         0xB0 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_TPE;
         }
         0xB1 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_TPD;
         }
         0xB2 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_GPIPE;
         }
         0xB3 => {
             let _ = get_explicit_tag(asn1_data)?;
             let _ = get_text_seq_id(asn1_data, &mut seqid.text_id)?;
-            let _ = asn1_indefinite_tag_end(asn1_data)?;
+            asn1_indefinite_tag_end(asn1_data)?;
             seqid.seq_id_type = SEQ_NAMED_ANNOT_TRACK;
         }
         _ => {
@@ -1084,7 +1150,7 @@ fn get_seq_id(asn1_data: &mut Asn1Data, seqid: &mut SeqId) -> io::Result<i32> {
 /// `blast_defline.c`.
 fn get_ints(asn1_data: &mut Asn1Data, vec: &mut Vec<Integer>) -> io::Result<i32> {
     let mut value = 0;
-    let _ = asn1_sequence_start(asn1_data)?;
+    asn1_sequence_start(asn1_data)?;
     loop {
         if asn1_peek_byte(asn1_data)? == 0x02 {
             let _ = asn1_get_integer(asn1_data, &mut value)?;
@@ -1093,7 +1159,7 @@ fn get_ints(asn1_data: &mut Asn1Data, vec: &mut Vec<Integer>) -> io::Result<i32>
             break;
         }
     }
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -1108,7 +1174,7 @@ fn get_memberships(asn1_data: &mut Asn1Data, memberships: &mut Vec<Integer>) -> 
 
     let _ = get_explicit_tag(asn1_data)?;
     let _ = get_ints(asn1_data, memberships)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -1123,7 +1189,7 @@ fn get_links(asn1_data: &mut Asn1Data, links: &mut Vec<Integer>) -> io::Result<i
 
     let _ = get_explicit_tag(asn1_data)?;
     let _ = get_ints(asn1_data, links)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
@@ -1138,22 +1204,21 @@ fn get_other_info(asn1_data: &mut Asn1Data, other_info: &mut Vec<Integer>) -> io
 
     let _ = get_explicit_tag(asn1_data)?;
     let _ = get_ints(asn1_data, other_info)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
     Ok(1)
 }
 
 /// Decode a single `Blast-def-line` SEQUENCE: title, seq-id list,
 /// optional taxid, and optional memberships/links/other-info vectors.
-/// Returns 0 if the cursor isn't currently at a SEQUENCE start. Ports
-/// `get_blast_defline` from `blast_defline.c`.
-fn get_blast_defline(asn1_data: &mut Asn1Data, defline: &mut BlastDefline) -> io::Result<i32> {
-    if !asn1_sequence_start(asn1_data)? {
-        return Ok(0);
-    }
+/// Ports `get_blast_defline` from `blast_defline.c`.
+fn get_blast_defline(asn1_data: &mut Asn1Data, defline: &mut BlastDefline) -> io::Result<()> {
+    asn1_sequence_start(asn1_data)?;
     asn1_get_optional_visible_string_field(asn1_data, 0xA0, &mut defline.title)?;
-    let _ = get_explicit_tag(asn1_data)?;
-    let _ = asn1_sequence_start(asn1_data)?;
+    if get_explicit_tag(asn1_data)? != 0xA1 {
+        return Err(invalid_blast("expected BLAST seq-id list"));
+    }
+    asn1_sequence_start(asn1_data)?;
     loop {
         let mut id = SeqId::default();
         let seq_id_type = get_seq_id(asn1_data, &mut id)?;
@@ -1162,15 +1227,15 @@ fn get_blast_defline(asn1_data: &mut Asn1Data, defline: &mut BlastDefline) -> io
         }
         defline.seq_ids.push(id);
     }
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
     asn1_get_optional_integer_field(asn1_data, 0xA2, &mut defline.taxid)?;
     let _ = get_memberships(asn1_data, &mut defline.memberships)?;
     let _ = get_links(asn1_data, &mut defline.links)?;
     let _ = get_other_info(asn1_data, &mut defline.other_info)?;
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
-    Ok(1)
+    Ok(())
 }
 
 /// Construct an empty `BlastDefline`. Ports `init_blast_defline` from
@@ -1217,26 +1282,23 @@ fn get_blast_deflines(
     if load_more_data(asn1_data)? == 0 {
         return Ok(0);
     }
-    let _ = asn1_sequence_start(asn1_data)?;
+    asn1_sequence_start(asn1_data)?;
     loop {
         if i == deflines.len() {
             deflines.push(init_blast_defline());
         }
         reset_blast_defline(&mut deflines[i]);
-        let retval = get_blast_defline(asn1_data, &mut deflines[i])?;
-        if retval == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "error parsing defline",
-            ));
-        }
+        get_blast_defline(asn1_data, &mut deflines[i])?;
         i += 1;
         if asn1_is_end_of_sequence(asn1_data)? {
             break;
         }
     }
-    let _ = asn1_indefinite_tag_end(asn1_data)?;
+    asn1_indefinite_tag_end(asn1_data)?;
 
+    if asn1_data.curr_pos != asn1_data.buf_len {
+        return Err(invalid_blast("trailing data in BLAST header"));
+    }
     Ok(i as i32)
 }
 
@@ -1248,8 +1310,14 @@ fn init_hdr_data(
     hdr_offsets: &mut [u8],
     num_oids: u32,
 ) -> io::Result<BlastHdrData> {
+    if offset_at(hdr_offsets, 0) != 0 {
+        return Err(invalid_blast("invalid first header offset"));
+    }
     for i in 1..(num_oids + 1) {
-        let delta = offset_at(hdr_offsets, i) - offset_at(hdr_offsets, i - 1);
+        let delta = offset_at(hdr_offsets, i)
+            .checked_sub(offset_at(hdr_offsets, i - 1))
+            .filter(|&n| n != 0)
+            .ok_or_else(|| invalid_blast("invalid BLAST header offsets"))?;
         set_offset(hdr_offsets, i - 1, delta);
     }
     let mut block_lens = Vec::with_capacity(num_oids as usize);
@@ -1285,16 +1353,24 @@ fn free_hdr_data(hdr: &mut BlastHdrData) {
 fn db_tag_to_string(s: &mut BlastString, tag: &DbTag) {
     string_append_bytes(s, &tag.db);
     string_append_char(s, b'_');
-    if tag.tag.id_type == 1 {
-        string_append_int(s, tag.tag.id);
+    object_id_to_string(s, &tag.tag);
+}
+
+fn object_id_to_string(s: &mut BlastString, id: &ObjectId) {
+    if id.id_type == 1 {
+        string_append_int(s, id.id);
     } else {
-        string_append_bytes(s, &tag.tag.str_value);
+        string_append_bytes(s, &id.str_value);
     }
 }
 
 /// Format a `Textseq-id` as `accession[.version]`. Ports
 /// `text_seq_id_to_string` from `blast_to_fasta.c`.
 fn text_seq_id_to_string(s: &mut BlastString, seqid: &TextSeqId) {
+    if seqid.acc.is_empty() {
+        string_append_bytes(s, &seqid.name);
+        return;
+    }
     string_append_bytes(s, &seqid.acc);
     if seqid.ver > 0 {
         string_append_char(s, b'.');
@@ -1325,7 +1401,7 @@ fn defline_to_header(
     deflines: &[BlastDefline],
     include_taxid: bool,
     curr_defline: usize,
-) {
+) -> io::Result<()> {
     string_append_char(s, b'>');
     let defline = &deflines[curr_defline];
 
@@ -1335,17 +1411,69 @@ fn defline_to_header(
         string_append_char(s, b'|');
     }
 
+    let id_start = s.len;
     for seq_id in &defline.seq_ids {
         match seq_id.seq_id_type {
+            // RC2 explicitly omits GI aliases. Other ID variants must read
+            // the field populated by get_seq_id, even without an accession.
             SEQ_GI => {}
+            SEQ_LOCAL => object_id_to_string(s, &seq_id.obj_id),
+            SEQ_GIBBSQ | SEQ_GIBBMT => {
+                string_append_str(
+                    s,
+                    if seq_id.seq_id_type == SEQ_GIBBSQ {
+                        "bbs|"
+                    } else {
+                        "bbm|"
+                    },
+                );
+                string_append_str(s, &seq_id.int_id.to_string());
+            }
+            SEQ_GIIM => {
+                string_append_str(s, "gim|");
+                string_append_int(s, seq_id.giim_id.id);
+            }
+            SEQ_PATENT => {
+                let patent = &seq_id.pat_id;
+                let citation = &patent.cit;
+                let number = if citation.doc_number_type == 1 {
+                    string_append_str(s, "pat|");
+                    &citation.number
+                } else {
+                    string_append_str(s, "pgp|");
+                    &citation.app_number
+                };
+                string_append_bytes(s, &citation.country);
+                string_append_char(s, b'|');
+                string_append_bytes(s, number);
+                string_append_char(s, b'|');
+                string_append_int(s, patent.seqid);
+            }
             SEQ_PDB => pdb_seq_id_to_string(s, &seq_id.pdb_id),
             SEQ_GENERAL => db_tag_to_string(s, &seq_id.db_tag_id),
             _ => text_seq_id_to_string(s, &seq_id.text_id),
         }
     }
 
+    // A GI-only defline would otherwise have no FASTA identifier.
+    if s.len == id_start {
+        if let Some(gi) = defline.seq_ids.iter().find(|id| id.seq_id_type == SEQ_GI) {
+            string_append_str(s, "gi|");
+            string_append_str(s, &gi.int_id.to_string());
+            string_append_char(s, b'|');
+        }
+    }
+
+    // Neither the taxid prefix nor an earlier defline supplies this ID.
+    if string_data(s)
+        .get(id_start as usize)
+        .is_none_or(|b| b.is_ascii_whitespace() || matches!(*b, 1 | 11))
+    {
+        return Err(invalid_blast("missing BLAST sequence identifier"));
+    }
     string_append_char(s, b' ');
     string_append_bytes(s, &defline.title);
+    Ok(())
 }
 
 /// Concatenate the FASTA headers for all `num_deflines` parsed
@@ -1357,13 +1485,14 @@ fn deflines_to_header(
     deflines: &[BlastDefline],
     include_taxid: bool,
     num_deflines: i32,
-) {
+) -> io::Result<()> {
     for i in 0..(num_deflines as usize) {
         if string_length(s) > 0 {
             string_append_char(s, b' ');
         }
-        defline_to_header(s, deflines, include_taxid, i);
+        defline_to_header(s, deflines, include_taxid, i)?;
     }
+    Ok(())
 }
 
 /// Convenience wrapper that pulls the next OID's deflines into the
@@ -1373,19 +1502,24 @@ fn get_deflines(hdr_data: &mut BlastHdrData) -> io::Result<i32> {
     get_blast_deflines(&mut hdr_data.asn1, &mut hdr_data.deflines)
 }
 
-/// Open the BLAST sequence file (`.nsq`/`.psq`), discard the leading
-/// version byte, and pre-allocate the working sequence/buffer storage
-/// according to the maximum sequence length and maximum block size in
-/// the database. Ports `init_seq_data` from `blast_to_fasta.c`.
-fn init_seq_data(filename: &str, max_seq_len: u32, max_buf_size: u32) -> io::Result<BlastSeqData> {
+/// Both .nsq and .psq begin with a single NUL before the first OID.
+fn open_sequence_file(filename: &str) -> io::Result<File> {
     let mut seq_file = open_file(filename)?;
     let mut first_byte = [0u8; 1];
     seq_file.read_exact(&mut first_byte)?;
+    if first_byte != [0] {
+        return Err(invalid_blast("missing BLAST sequence file sentinel"));
+    }
+    Ok(seq_file)
+}
 
-    let mut seq = init_string();
-    string_reserve(&mut seq, max_seq_len + 1);
-    let mut buffer = init_string();
-    string_reserve(&mut buffer, max_buf_size + 1);
+/// Validate packed block bounds. Allocate the decoded sequence from
+/// its checked length, never the untrusted index maximum.
+fn init_seq_data(filename: &str, end: u32) -> io::Result<BlastSeqData> {
+    let seq_file = open_sequence_file(filename)?;
+    check_volume_end(&seq_file, u64::from(end))?;
+    let seq = init_string();
+    let buffer = init_string();
 
     Ok(BlastSeqData {
         seq_file,
@@ -1400,15 +1534,16 @@ fn init_seq_data(filename: &str, max_seq_len: u32, max_buf_size: u32) -> io::Res
 /// Compute the largest delta between consecutive offsets in a
 /// cumulative offset array, i.e. the biggest single block we'll need
 /// to buffer. Ports `max_block_size` from `blast_to_fasta.c`.
-fn max_block_size(offsets: &[u8], length: u32) -> u32 {
+fn max_block_size(offsets: &[u8], num_oids: u32) -> io::Result<u32> {
     let mut max_length = 0;
-    for i in 1..length {
-        let delta = offset_at(offsets, i) - offset_at(offsets, i - 1);
-        if delta > max_length {
-            max_length = delta;
-        }
+    for i in 1..=num_oids {
+        let delta = offset_at(offsets, i)
+            .checked_sub(offset_at(offsets, i - 1))
+            .filter(|&n| n > 0 && n < u32::MAX - 1)
+            .ok_or_else(|| invalid_blast("invalid BLAST sequence offsets"))?;
+        max_length = max_length.max(delta);
     }
-    max_length
+    Ok(max_length)
 }
 
 /// An OID has ambiguity data iff the sequence block ends before the
@@ -1428,11 +1563,25 @@ fn get_nucleotide_length(data: &[u8], data_length: usize) -> u32 {
     ((data_length - 1) as u32) * 4 + remainder
 }
 
+fn reserve_sequence(s: &mut BlastString, len: u32) -> io::Result<()> {
+    let size = len
+        .checked_add(2)
+        .ok_or_else(|| invalid_blast("BLAST sequence too long"))?;
+    if size as usize > s.string.len() {
+        s.string
+            .try_reserve_exact(size as usize - s.string.len())
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        s.string.resize(size as usize, 0);
+        s.cap = size;
+    }
+    Ok(())
+}
+
 /// Read the next OID's raw sequence block into `seq.buffer`. Ports
 /// `read_seq_block` from `blast_to_fasta.c`.
 fn read_seq_block(seq: &mut BlastSeqData, block_length: u32) -> io::Result<()> {
     string_clear(&mut seq.buffer);
-    string_reserve(&mut seq.buffer, block_length + 1);
+    reserve_sequence(&mut seq.buffer, block_length)?;
     seq.buffer.len = read_into_buffer(
         &mut seq.seq_file,
         &mut seq.buffer.string[..block_length as usize],
@@ -1456,10 +1605,22 @@ fn read_ambiguous_data(
     output: &mut Vec<Amb>,
     output_length: u32,
     format: &mut u32,
-) -> u32 {
-    let mut amb_data_len = u32::from_be_bytes(input[..4].try_into().unwrap());
+) -> io::Result<u32> {
+    let header = input
+        .get(..4)
+        .ok_or_else(|| invalid_blast("missing BLAST ambiguity count"))?;
+    let mut amb_data_len = u32::from_be_bytes(header.try_into().unwrap());
     *format = u32::from((amb_data_len & 0x8000_0000) == 0x8000_0000);
     amb_data_len &= 0x7fff_ffff;
+    // The writer places the next OID immediately after the declared
+    // 32-bit words, with two words per extended entry and no padding.
+    let payload = input.len() - 4;
+    if !payload.is_multiple_of(4)
+        || amb_data_len as usize != payload / 4
+        || (*format == 1 && !amb_data_len.is_multiple_of(2))
+    {
+        return Err(invalid_blast("invalid BLAST ambiguity count"));
+    }
     if amb_data_len > output_length {
         output.resize(
             amb_data_len as usize,
@@ -1479,14 +1640,14 @@ fn read_ambiguous_data(
             output[i] = Amb::Amb64(u64_to_amb64(segment));
             pos += 8;
         }
-        count
+        Ok(count)
     } else {
         for i in 0..amb_data_len as usize {
             let segment = u32::from_be_bytes(input[pos..pos + 4].try_into().unwrap());
             output[i] = Amb::Amb32(u32_to_amb32(segment));
             pos += 4;
         }
-        amb_data_len
+        Ok(amb_data_len)
     }
 }
 
@@ -1503,15 +1664,18 @@ fn reconstruct_sequence(
     seq: &mut BlastSeqData,
     mut unamb_data_len: u32,
     amb_data_len: u32,
-    format: u32,
-) {
+) -> io::Result<()> {
     let buffer = string_data(&seq.buffer);
     let final_byte = buffer[(unamb_data_len - 1) as usize];
     unamb_data_len -= 1;
     let mut nucs_in_final_byte = u32::from(final_byte & 0x3);
-    let nuc_len = unamb_data_len * 4 + nucs_in_final_byte;
+    let nuc_len = unamb_data_len
+        .checked_mul(4)
+        .and_then(|len| len.checked_add(nucs_in_final_byte))
+        .filter(|&n| n < u32::MAX - 1)
+        .ok_or_else(|| invalid_blast("BLAST sequence too long"))?;
 
-    string_reserve(&mut seq.seq, nuc_len + 1);
+    reserve_sequence(&mut seq.seq, nuc_len)?;
     let seq_buf = &mut seq.seq.string;
     let mut j = 0usize;
     for i in 0..(unamb_data_len as usize) {
@@ -1531,26 +1695,20 @@ fn reconstruct_sequence(
         k -= 1;
     }
 
-    if format == 1 {
-        for amb in seq.amb_data.iter().take(amb_data_len as usize) {
-            if let Amb::Amb64(a) = amb {
-                for pos in a.offset..=(a.offset + u32::from(a.length)) {
-                    seq_buf[pos as usize] = MASK2DNA[a.value as usize];
-                }
-            }
-        }
-    } else {
-        for amb in seq.amb_data.iter().take(amb_data_len as usize) {
-            if let Amb::Amb32(a) = amb {
-                for pos in a.offset..=(a.offset + u32::from(a.length)) {
-                    seq_buf[pos as usize] = MASK2DNA[a.value as usize];
-                }
-            }
-        }
+    for amb in seq.amb_data.iter().take(amb_data_len as usize) {
+        let (start, length, value) = match amb {
+            Amb::Amb32(a) => (a.offset, u32::from(a.length), a.value),
+            Amb::Amb64(a) => (a.offset, u32::from(a.length), a.value),
+        };
+        let end = start
+            .checked_add(length)
+            .filter(|&end| end < nuc_len)
+            .ok_or_else(|| invalid_blast("BLAST ambiguity outside sequence"))?;
+        seq_buf[start as usize..=end as usize].fill(MASK2DNA[value as usize]);
     }
-
     seq_buf[nuc_len as usize] = 0;
     seq.seq.len = nuc_len;
+    Ok(())
 }
 
 /// Read and decode the next OID's sequence. Looks up the sequence and
@@ -1565,6 +1723,9 @@ fn next_sequence(seq: &mut BlastSeqData, idx_data: &BlastIdxData) -> io::Result<
     let seq_end = offset_at(&idx_data.seq_arr, i + 1);
     let amb_start = offset_at(&idx_data.amb_arr, i);
 
+    if amb_start <= seq_start || amb_start > seq_end {
+        return Err(invalid_blast("invalid BLAST ambiguity offset"));
+    }
     read_seq_block(seq, seq_end - seq_start)?;
     if has_ambiguous_data(seq_end, amb_start) {
         let buffer = string_data(&seq.buffer);
@@ -1573,17 +1734,28 @@ fn next_sequence(seq: &mut BlastSeqData, idx_data: &BlastIdxData) -> io::Result<
             &mut seq.amb_data,
             seq.amb_data_cap,
             &mut format,
-        );
+        )?;
         if amb_data_len > seq.amb_data_cap {
             seq.amb_data_cap = amb_data_len;
         }
     }
 
     let unamb_data_len = amb_start - seq_start;
-    reconstruct_sequence(seq, unamb_data_len, amb_data_len, format);
+    reconstruct_sequence(seq, unamb_data_len, amb_data_len)?;
     seq.curr_pos += 1;
 
     Ok(0)
+}
+
+// Check the complete rendered header, including the numeric PDB chain byte,
+// before writing any part of it. One header must occupy exactly one line.
+fn write_fasta_header(header: &BlastString, out: &mut dyn Write) -> io::Result<()> {
+    let bytes = string_data(header);
+    if memchr::memchr3(0, b'\r', b'\n', bytes).is_some() || std::str::from_utf8(bytes).is_err() {
+        return Err(invalid_blast("invalid BLAST FASTA header"));
+    }
+    out.write_all(bytes)?;
+    out.write_all(b"\n")
 }
 
 /// Write `seq` to `out` wrapped at `seq_width` columns, terminating
@@ -1633,78 +1805,11 @@ fn c_string_bytes(s: &mut BlastString) -> &[u8] {
     &data[..data.len().saturating_sub(1)]
 }
 
-/// BLAST database index header.
-struct BlastIndex {
-    fmt_version: u32,
-    db_seq_type: u32, // 0 = nucleotide, 1 = protein
-    num_oids: u32,
-    title: String,
-    #[allow(dead_code)]
-    date: String,
-    hdr_offsets: Vec<u32>,
-    seq_offsets: Vec<u32>,
-    #[allow(dead_code)]
-    amb_offsets: Vec<u32>,
-}
-
 /// Read a 4-byte big-endian u32.
 fn read_be_u32(file: &mut File) -> io::Result<u32> {
     let mut buf = [0u8; 4];
     file.read_exact(&mut buf)?;
     Ok(u32::from_be_bytes(buf))
-}
-
-/// Read a 4-byte big-endian u32 as length-prefixed string.
-fn read_length_prefixed_string(file: &mut File) -> io::Result<String> {
-    let len = read_be_u32(file)? as usize;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
-/// Parse a BLAST index file (.nin or .pin).
-fn parse_blast_index(idx_path: &str) -> io::Result<BlastIndex> {
-    let mut file = File::open(idx_path)?;
-
-    let fmt_version = read_be_u32(&mut file)?;
-    let db_seq_type = read_be_u32(&mut file)?;
-    let _volume = read_be_u32(&mut file)?;
-    let title = read_length_prefixed_string(&mut file)?;
-    let date = read_length_prefixed_string(&mut file)?;
-    let num_oids = read_be_u32(&mut file)?;
-    let _vol_len_hi = read_be_u32(&mut file)?;
-    let _vol_len_lo = read_be_u32(&mut file)?;
-    let _max_seq_len = read_be_u32(&mut file)?;
-
-    // Read offset arrays
-    let mut hdr_offsets = Vec::with_capacity(num_oids as usize + 1);
-    for _ in 0..=num_oids {
-        hdr_offsets.push(read_be_u32(&mut file)?);
-    }
-
-    let mut seq_offsets = Vec::with_capacity(num_oids as usize + 1);
-    for _ in 0..=num_oids {
-        seq_offsets.push(read_be_u32(&mut file)?);
-    }
-
-    let mut amb_offsets = Vec::with_capacity(num_oids as usize + 1);
-    if db_seq_type == 0 {
-        // Nucleotide databases have ambiguity offsets
-        for _ in 0..=num_oids {
-            amb_offsets.push(read_be_u32(&mut file)?);
-        }
-    }
-
-    Ok(BlastIndex {
-        fmt_version,
-        db_seq_type,
-        num_oids,
-        title,
-        date,
-        hdr_offsets,
-        seq_offsets,
-        amb_offsets,
-    })
 }
 
 /// Decode a 2-bit packed nucleotide sequence.
@@ -1729,124 +1834,83 @@ fn decode_ncbi2na(packed: &[u8], length: usize) -> Vec<u8> {
 /// `db_prefix` is the path without extension (e.g., "mydb" for mydb.nin, mydb.nhr, mydb.nsq).
 /// `output_path` is the FASTA output file path.
 /// `include_taxid` adds kraken:taxid| prefix to headers if true.
-pub fn blast_to_fasta(db_prefix: &str, output_path: &str, _include_taxid: bool) -> io::Result<()> {
+pub fn blast_to_fasta(db_prefix: &str, output_path: &str, include_taxid: bool) -> io::Result<()> {
     // Determine file extensions based on database type
     let idx_nuc = format!("{db_prefix}.nin");
     let idx_pro = format!("{db_prefix}.pin");
 
-    let (idx_path, hdr_ext, seq_ext) = if Path::new(&idx_nuc).exists() {
-        (idx_nuc, "nhr", "nsq")
-    } else if Path::new(&idx_pro).exists() {
-        (idx_pro, "phr", "psq")
-    } else {
+    if Path::new(&idx_nuc).try_exists()? {
+        return convert_nucleotide_volume(db_prefix, output_path, include_taxid, false, 80);
+    }
+    if !Path::new(&idx_pro).try_exists()? {
         return Err(io::Error::other(format!(
             "Cannot find BLAST index at {db_prefix}.nin or {db_prefix}.pin"
         )));
-    };
+    }
+    let mut idx = init_idx_data(&idx_pro)?;
+    read_idx_data(&mut idx)?;
+    if idx.db_seq_type != 1 {
+        return Err(invalid_blast("expected a protein BLAST index"));
+    }
+    writeln!(
+        io::stderr(),
+        "BLAST database: {}",
+        String::from_utf8_lossy(c_string_bytes(&mut idx.title))
+    )?;
+    writeln!(io::stderr(), "  Type: protein")?;
+    writeln!(io::stderr(), "  Sequences: {}", idx.num_oids)?;
+    writeln!(io::stderr(), "  Format version: {:#x}", idx.fmt_version)?;
+    let hdr_path = format!("{db_prefix}.phr");
+    let seq_path = format!("{db_prefix}.psq");
+    if offset_at(&idx.seq_arr, 0) != 1 {
+        return Err(invalid_blast("invalid first protein sequence offset"));
+    }
+    let longest = max_block_size(&idx.seq_arr, idx.num_oids)?.saturating_sub(1);
+    // Strictly increasing offsets include one trailing sentinel per OID.
+    let letters = u64::from(offset_at(&idx.seq_arr, idx.num_oids)) - 1 - u64::from(idx.num_oids);
+    if letters != idx.vol_len || longest > idx.max_seq_len {
+        return Err(invalid_blast("inconsistent BLAST protein sequence lengths"));
+    }
+    let file = open_sequence_file(&seq_path)?;
+    check_volume_end(&file, u64::from(offset_at(&idx.seq_arr, idx.num_oids)))?;
+    let mut seq = io::BufReader::new(file);
+    let mut hdr = init_hdr_data(&hdr_path, &mut idx.hdr_arr, idx.num_oids)?;
+    crate::utilities::check_output_paths(&[idx_pro, hdr_path, seq_path], &[output_path])?;
+    crate::utilities::write_converted_file(output_path, |output| {
+        for oid in 0..idx.num_oids {
+            let count = get_deflines(&mut hdr)?;
+            if count == 0 {
+                return Err(invalid_blast("missing BLAST header"));
+            }
+            string_clear(&mut hdr.fasta_hdr);
+            deflines_to_header(&mut hdr.fasta_hdr, &hdr.deflines, include_taxid, count)?;
+            write_fasta_header(&hdr.fasta_hdr, output)?;
 
-    let idx = parse_blast_index(&idx_path)?;
-    eprintln!("BLAST database: {}", idx.title);
-    eprintln!(
-        "  Type: {}",
-        if idx.db_seq_type == 0 {
-            "nucleotide"
-        } else {
-            "protein"
-        }
-    );
-    eprintln!("  Sequences: {}", idx.num_oids);
-    eprintln!("  Format version: {:#x}", idx.fmt_version);
-
-    if idx.db_seq_type != 0 {
-        let hdr_path = format!("{db_prefix}.{hdr_ext}");
-        let seq_path = format!("{db_prefix}.{seq_ext}");
-        let mut hdr_file = File::open(&hdr_path)?;
-        let mut seq_file = File::open(&seq_path)?;
-        let mut output = BufWriter::new(File::create(output_path)?);
-
-        for oid in 0..idx.num_oids as usize {
-            let hdr_start = idx.hdr_offsets[oid] as u64;
-            let hdr_end = idx.hdr_offsets[oid + 1] as u64;
-            let hdr_len = (hdr_end - hdr_start) as usize;
-            hdr_file.seek(SeekFrom::Start(hdr_start))?;
-            let mut hdr_buf = vec![0u8; hdr_len];
-            hdr_file.read_exact(&mut hdr_buf)?;
-            let header_text = extract_readable_header(&hdr_buf);
-
-            let seq_start = idx.seq_offsets[oid] as u64;
-            let seq_end = idx.seq_offsets[oid + 1] as u64;
-            let seq_len = (seq_end - seq_start) as usize;
-            seq_file.seek(SeekFrom::Start(seq_start))?;
-            let mut seq_buf = vec![0u8; seq_len];
-            seq_file.read_exact(&mut seq_buf)?;
-            let seq: Vec<u8> = seq_buf.iter().map(|&b| ncbi_aa_decode(b)).collect();
-            writeln!(output, ">{header_text}")?;
-            for chunk in seq.chunks(70) {
-                output.write_all(chunk)?;
+            // The strictly increasing offsets include one trailing zero per OID.
+            let mut remaining = offset_at(&idx.seq_arr, oid + 1) - offset_at(&idx.seq_arr, oid) - 1;
+            let mut line = [0u8; 70];
+            while remaining > 0 {
+                let n = remaining.min(line.len() as u32) as usize;
+                seq.read_exact(&mut line[..n])?;
+                for code in &mut line[..n] {
+                    *code = ncbi_aa_decode(*code)?;
+                }
+                output.write_all(&line[..n])?;
                 output.write_all(b"\n")?;
+                remaining -= n as u32;
+            }
+            seq.read_exact(&mut line[..1])?;
+            if line[0] != 0 {
+                return Err(invalid_blast("missing protein sequence terminator"));
             }
         }
-
-        eprintln!("Wrote {} sequences to {output_path}", idx.num_oids);
-        return Ok(());
-    }
-
-    let idx_path = format!("{db_prefix}.nin");
-    let hdr_path = format!("{db_prefix}.nhr");
-    let seq_path = format!("{db_prefix}.nsq");
-
-    let mut idx_data = init_idx_data(&idx_path)?;
-    read_idx_data(&mut idx_data)?;
-    let num_oids = idx_data.num_oids;
-    let max_seq_len = idx_data.max_seq_len;
-    let max_seq_block_size = next_power_of_2(max_block_size(&idx_data.seq_arr, idx_data.num_oids));
-    let mut hdr_data = init_hdr_data(&hdr_path, &mut idx_data.hdr_arr, idx_data.num_oids)?;
-    let mut seq_data = init_seq_data(&seq_path, max_seq_len, max_seq_block_size)?;
-    let mut out_file = BufWriter::new(File::create(output_path)?);
-
-    eprintln!("The version of this database is {:X}", idx_data.fmt_version);
-    eprintln!(
-        "Sequence type is: {}",
-        if idx_data.db_seq_type == 0 {
-            "nucleotide"
-        } else {
-            "protein"
-        }
-    );
-    eprintln!("Volume number: {}", idx_data.volume);
-    eprintln!(
-        "Title of volume: {}",
-        String::from_utf8_lossy(c_string_bytes(&mut idx_data.title))
-    );
-    eprintln!(
-        "Date created: {}",
-        String::from_utf8_lossy(c_string_bytes(&mut idx_data.date))
-    );
-    eprintln!("Number of OIDs: {}", idx_data.num_oids);
-    eprintln!("Maximum sequence length: {}", idx_data.max_seq_len);
-
-    for _ in 0..(idx_data.num_oids + 1) {
-        let num_headers = get_deflines(&mut hdr_data)?;
-        if num_headers == 0 {
-            break;
-        }
-        let _ = next_sequence(&mut seq_data, &idx_data)?;
-        string_clear(&mut hdr_data.fasta_hdr);
-        deflines_to_header(
-            &mut hdr_data.fasta_hdr,
-            &hdr_data.deflines,
-            _include_taxid,
-            num_headers,
-        );
-        out_file.write_all(to_c_string(&mut hdr_data.fasta_hdr))?;
-        out_file.write_all(b"\n")?;
-        write_sequence(&seq_data.seq, 80, &mut out_file)?;
-    }
-
-    free_idx_data(&mut idx_data);
-    free_hdr_data(&mut hdr_data);
-    free_seq_data(&mut seq_data);
-    eprintln!("Wrote {} sequences to {output_path}", num_oids);
+        Ok(())
+    })?;
+    writeln!(
+        io::stderr(),
+        "Wrote {} sequences to {output_path}",
+        idx.num_oids
+    )?;
     Ok(())
 }
 
@@ -1888,17 +1952,12 @@ pub fn blast_to_fasta_main(args: &[String]) -> io::Result<()> {
     let mut split_hdr = false;
     let mut include_taxid = false;
     let mut out_filename: Option<String> = None;
-    let mut volume: Option<String> = None;
+    let (args, operands) = crate::utilities::expand_options_with_operands(args, "ow", &[])?;
 
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
-            "-h" => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    blast_to_fasta_help(&prog),
-                ))
-            }
+            "-h" => return Err(crate::cli::help_requested(blast_to_fasta_help(&prog))),
             "-o" => {
                 i += 1;
                 out_filename = Some(args.get(i).cloned().ok_or_else(|| {
@@ -1922,26 +1981,23 @@ pub fn blast_to_fasta_main(args: &[String]) -> io::Result<()> {
                     ));
                 }
             }
-            other if other.starts_with('-') => {
+            _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     blast_to_fasta_usage(&prog),
-                ));
-            }
-            other => {
-                if volume.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        blast_to_fasta_usage(&prog),
-                    ));
-                }
-                volume = Some(other.to_string());
+                ))
             }
         }
         i += 1;
     }
 
-    let volume = volume.ok_or_else(|| {
+    if operands.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            blast_to_fasta_usage(&prog),
+        ));
+    }
+    let volume = operands.into_iter().next().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -1952,116 +2008,124 @@ pub fn blast_to_fasta_main(args: &[String]) -> io::Result<()> {
     })?;
     let out_filename = out_filename.unwrap_or_else(|| format!("{volume}.fna"));
 
+    convert_nucleotide_volume(&volume, &out_filename, include_taxid, split_hdr, seq_width)
+}
+
+fn convert_nucleotide_volume(
+    volume: &str,
+    out_filename: &str,
+    include_taxid: bool,
+    split_hdr: bool,
+    seq_width: usize,
+) -> io::Result<()> {
     let idx_path = format!("{volume}.nin");
     let hdr_path = format!("{volume}.nhr");
     let seq_path = format!("{volume}.nsq");
 
     let mut idx_data = init_idx_data(&idx_path)?;
     read_idx_data(&mut idx_data)?;
-    let max_seq_block_size = next_power_of_2(max_block_size(&idx_data.seq_arr, idx_data.num_oids));
+    if idx_data.db_seq_type != 0 {
+        return Err(invalid_blast("expected a nucleotide BLAST index"));
+    }
+    if offset_at(&idx_data.seq_arr, 0) != 1 {
+        return Err(invalid_blast("invalid first nucleotide sequence offset"));
+    }
+    max_block_size(&idx_data.seq_arr, idx_data.num_oids)?;
+    let end = offset_at(&idx_data.seq_arr, idx_data.num_oids);
     let mut hdr_data = init_hdr_data(&hdr_path, &mut idx_data.hdr_arr, idx_data.num_oids)?;
-    let mut seq_data = init_seq_data(&seq_path, idx_data.max_seq_len, max_seq_block_size)?;
+    let mut seq_data = init_seq_data(&seq_path, end)?;
 
-    eprintln!("The version of this database is {:X}", idx_data.fmt_version);
-    eprintln!(
+    writeln!(
+        io::stderr(),
+        "The version of this database is {:X}",
+        idx_data.fmt_version
+    )?;
+    writeln!(
+        io::stderr(),
         "Sequence type is: {}",
         if idx_data.db_seq_type == 0 {
             "nucleotide"
         } else {
             "protein"
         }
-    );
-    eprintln!("Volume number: {}", idx_data.volume);
-    eprintln!(
+    )?;
+    writeln!(io::stderr(), "Volume number: {}", idx_data.volume)?;
+    writeln!(
+        io::stderr(),
         "Title of volume: {}",
         String::from_utf8_lossy(c_string_bytes(&mut idx_data.title))
-    );
-    eprintln!(
+    )?;
+    writeln!(
+        io::stderr(),
         "Date created: {}",
         String::from_utf8_lossy(c_string_bytes(&mut idx_data.date))
-    );
-    eprintln!("Number of OIDs: {}", idx_data.num_oids);
-    eprintln!("Maximum sequence length: {}", idx_data.max_seq_len);
+    )?;
+    writeln!(io::stderr(), "Number of OIDs: {}", idx_data.num_oids)?;
+    writeln!(
+        io::stderr(),
+        "Maximum sequence length: {}",
+        idx_data.max_seq_len
+    )?;
 
-    let mut out_file = BufWriter::new(File::create(&out_filename)?);
-    for _ in 0..(idx_data.num_oids + 1) {
-        let num_headers = get_deflines(&mut hdr_data)?;
-        if num_headers == 0 {
-            break;
-        }
-        let _ = next_sequence(&mut seq_data, &idx_data)?;
-        if split_hdr {
-            for header_idx in 0..(num_headers as usize) {
+    crate::utilities::check_output_paths(&[idx_path, hdr_path, seq_path], &[out_filename])?;
+    crate::utilities::write_converted_file(out_filename, |out_file| {
+        let mut letters = 0u64;
+        for _ in 0..idx_data.num_oids {
+            let num_headers = get_deflines(&mut hdr_data)?;
+            if num_headers == 0 {
+                return Err(invalid_blast("missing BLAST header"));
+            }
+            next_sequence(&mut seq_data, &idx_data)?;
+            // Each OID contributes once even if multiple headers are emitted.
+            letters += u64::from(seq_data.seq.len);
+            if seq_data.seq.len > idx_data.max_seq_len || letters > idx_data.vol_len {
+                return Err(invalid_blast(
+                    "inconsistent BLAST nucleotide sequence lengths",
+                ));
+            }
+            if split_hdr {
+                for header_idx in 0..(num_headers as usize) {
+                    string_clear(&mut hdr_data.fasta_hdr);
+                    defline_to_header(
+                        &mut hdr_data.fasta_hdr,
+                        &hdr_data.deflines,
+                        include_taxid,
+                        header_idx,
+                    )?;
+                    write_fasta_header(&hdr_data.fasta_hdr, out_file)?;
+                    write_sequence(&seq_data.seq, seq_width, out_file)?;
+                }
+            } else {
                 string_clear(&mut hdr_data.fasta_hdr);
-                defline_to_header(
+                deflines_to_header(
                     &mut hdr_data.fasta_hdr,
                     &hdr_data.deflines,
                     include_taxid,
-                    header_idx,
-                );
-                out_file.write_all(to_c_string(&mut hdr_data.fasta_hdr))?;
-                out_file.write_all(b"\n")?;
-                write_sequence(&seq_data.seq, seq_width, &mut out_file)?;
+                    num_headers,
+                )?;
+                write_fasta_header(&hdr_data.fasta_hdr, out_file)?;
+                write_sequence(&seq_data.seq, seq_width, out_file)?;
             }
-        } else {
-            string_clear(&mut hdr_data.fasta_hdr);
-            deflines_to_header(
-                &mut hdr_data.fasta_hdr,
-                &hdr_data.deflines,
-                include_taxid,
-                num_headers,
-            );
-            out_file.write_all(to_c_string(&mut hdr_data.fasta_hdr))?;
-            out_file.write_all(b"\n")?;
-            write_sequence(&seq_data.seq, seq_width, &mut out_file)?;
         }
-    }
 
+        if letters != idx_data.vol_len {
+            return Err(invalid_blast("inconsistent BLAST nucleotide volume length"));
+        }
+        Ok(())
+    })?;
     free_idx_data(&mut idx_data);
     free_hdr_data(&mut hdr_data);
     free_seq_data(&mut seq_data);
     Ok(())
 }
 
-/// Extract readable text from ASN.1 encoded header data.
-/// This is a simplified extraction that finds printable ASCII strings.
-fn extract_readable_header(data: &[u8]) -> String {
-    // Find the longest printable ASCII run
-    let mut best_start = 0;
-    let mut best_len = 0;
-    let mut curr_start = 0;
-    let mut curr_len = 0;
-
-    for (i, &b) in data.iter().enumerate() {
-        if (0x20..0x7F).contains(&b) {
-            if curr_len == 0 {
-                curr_start = i;
-            }
-            curr_len += 1;
-            if curr_len > best_len {
-                best_start = curr_start;
-                best_len = curr_len;
-            }
-        } else {
-            curr_len = 0;
-        }
-    }
-
-    if best_len > 0 {
-        String::from_utf8_lossy(&data[best_start..best_start + best_len]).into_owned()
-    } else {
-        format!("sequence_{}", data.len())
-    }
-}
-
 /// Decode NCBI amino acid encoding to ASCII.
-fn ncbi_aa_decode(code: u8) -> u8 {
+fn ncbi_aa_decode(code: u8) -> io::Result<u8> {
     const AA_TABLE: &[u8] = b"-ABCDEFGHIKLMNPQRSTVWXYZU*OJ";
-    if (code as usize) < AA_TABLE.len() {
-        AA_TABLE[code as usize]
-    } else {
-        b'X'
-    }
+    AA_TABLE
+        .get(code as usize)
+        .copied()
+        .ok_or_else(|| invalid_blast("invalid BLAST protein residue code"))
 }
 
 #[cfg(test)]
@@ -2144,20 +2208,41 @@ mod tests {
     }
 
     #[test]
+    fn ambiguity_count_must_cover_all_indexed_words() {
+        let decode = |bytes: &[u8]| read_ambiguous_data(bytes, &mut Vec::new(), 0, &mut 0);
+        assert_eq!(decode(&[0, 0, 0, 1, 0xf0, 0, 0, 1]).unwrap(), 1);
+        assert_eq!(
+            decode(&[0x80, 0, 0, 2, 0xf0, 0, 0, 0, 0, 0, 0, 1]).unwrap(),
+            1
+        );
+        for invalid in [
+            &[0, 0, 0, 0, 0xf0, 0, 0, 1][..],
+            &[0, 0, 0, 1, 0xf0, 0, 0, 1, 0],
+            &[0x80, 0, 0, 1, 0xf0, 0, 0, 0],
+            &[0x80, 0, 0, 2, 0xf0, 0, 0, 0],
+        ] {
+            assert_eq!(
+                decode(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
     /// Round-trip a minimal synthetic `.nin` header through
     /// `init_idx_data`/`read_idx_data`, asserting every parsed field.
     fn test_blast_index_helpers() {
         let path = write_temp_file(
             "blast_idx_test",
             &[
-                0, 0, 0, 1, // fmt_version
+                0, 0, 0, 5, // fmt_version
                 0, 0, 0, 2, // db_seq_type
                 0, 0, 0, 3, // volume
                 0, 0, 0, 1, b'T', // title
                 0, 0, 0, 1, b'L', // lmdb
                 0, 0, 0, 1, b'D', // date
                 0, 0, 0, 1, // num_oids
-                0, 0, 0, 0, 0, 0, 0, 7, // vol_len
+                7, 0, 0, 0, 1, 0, 0, 0, // vol_len
                 0, 0, 0, 9, // max_seq_len
                 0, 0, 0, 0, 0, 0, 0, 5, // hdr arr
                 0, 0, 0, 0, 0, 0, 0, 6, // seq arr
@@ -2167,12 +2252,12 @@ mod tests {
 
         let mut idx = init_idx_data(path.to_str().unwrap()).unwrap();
         read_idx_data(&mut idx).unwrap();
-        assert_eq!(idx.fmt_version, 1);
+        assert_eq!(idx.fmt_version, 5);
         assert_eq!(idx.db_seq_type, 2);
         assert_eq!(idx.volume, 3);
         assert_eq!(string_data(&idx.title), b"T");
         assert_eq!(idx.num_oids, 1);
-        assert_eq!(idx.vol_len, 7);
+        assert_eq!(idx.vol_len, (1u64 << 32) + 7);
         assert_eq!(idx.max_seq_len, 9);
         assert_eq!(idx.hdr_arr.len(), 9);
         free_idx_data(&mut idx);
@@ -2193,9 +2278,10 @@ mod tests {
                 0x00, 0x00, // end tag
             ],
         );
-        let mut asn1 = init_asn1(path.to_str().unwrap(), &[2, 5, 4, 2], 4).unwrap();
+        let mut asn1 = init_asn1(path.to_str().unwrap(), &[13], 1).unwrap();
+        load_more_data(&mut asn1).unwrap();
 
-        assert!(asn1_sequence_start(&mut asn1).unwrap());
+        asn1_sequence_start(&mut asn1).unwrap();
         let mut s = VisibleString::new();
         assert_eq!(asn1_get_visible_string(&mut asn1, &mut s).unwrap(), 3);
         assert_eq!(s, b"abc");
@@ -2204,8 +2290,19 @@ mod tests {
         assert_eq!(value, 300);
         assert!(asn1_is_end_of_sequence(&mut asn1).unwrap());
         assert_eq!(asn1.curr_pos, 11);
-        assert!(asn1_indefinite_tag_end(&mut asn1).unwrap());
+        asn1_indefinite_tag_end(&mut asn1).unwrap();
 
+        asn1.buffer[..7].copy_from_slice(&[2, 5, 1, 0, 0, 0, 7]);
+        asn1.curr_pos = 0;
+        let mut taxid = 0u32;
+        assert_eq!(
+            asn1_get_integer(&mut asn1, &mut taxid).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        asn1.curr_pos = 0;
+        let mut gi = 0u64;
+        asn1_get_integer(&mut asn1, &mut gi).unwrap();
+        assert_eq!(gi, (1u64 << 32) + 7);
         free_asn1(&mut asn1);
         std::fs::remove_file(path).unwrap();
     }
@@ -2224,6 +2321,7 @@ mod tests {
             ],
         );
         let mut asn1 = init_asn1(path.to_str().unwrap(), &[26], 1).unwrap();
+        load_more_data(&mut asn1).unwrap();
 
         let mut s = VisibleString::new();
         asn1_get_optional_visible_string_field(&mut asn1, 0xA0, &mut s).unwrap();
@@ -2282,6 +2380,80 @@ mod tests {
     }
 
     #[test]
+    fn headers_retain_ids_without_text_accessions() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (
+                &[0xa0, 128, 0xa1, 128, 26, 2, b'x', b'y', 0, 0, 0, 0],
+                b">xy title",
+            ),
+            (&[0xa0, 128, 0xa0, 128, 2, 1, 42, 0, 0, 0, 0], b">42 title"),
+            (&[0xa1, 128, 2, 1, 42, 0, 0], b">bbs|42 title"),
+            (&[0xa2, 128, 2, 1, 42, 0, 0], b">bbm|42 title"),
+            (
+                &[0xa3, 128, 48, 128, 0xa0, 128, 2, 1, 42, 0, 0, 0, 0, 0, 0],
+                b">gim|42 title",
+            ),
+            (
+                &[0xa6, 128, 48, 128, 0xa0, 128, 26, 1, b'x', 0, 0, 0, 0, 0, 0],
+                b">x title",
+            ),
+            (
+                &[
+                    0xa8, 128, 48, 128, 0xa0, 128, 2, 1, 3, 0, 0, 0xa1, 128, 48, 128, 0xa0, 128,
+                    26, 2, b'U', b'S', 0, 0, 0xa1, 128, 0xa0, 128, 26, 1, b'7', 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0,
+                ],
+                b">pat|US|7|3 title",
+            ),
+        ];
+        for (encoded, expected) in cases {
+            let path = write_temp_file("blast_seqid", encoded);
+            let mut cursor = init_asn1(path.to_str().unwrap(), &[encoded.len() as u32], 1).unwrap();
+            load_more_data(&mut cursor).unwrap();
+            let mut seqid = SeqId::default();
+            get_seq_id(&mut cursor, &mut seqid).unwrap();
+            let defline = BlastDefline {
+                title: b"title".to_vec(),
+                seq_ids: vec![seqid],
+                ..Default::default()
+            };
+            let mut header = init_string();
+            defline_to_header(&mut header, &[defline], false, 0).unwrap();
+            assert_eq!(string_data(&header), *expected);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_defline_requires_a_rendered_identifier() {
+        for seq_ids in [vec![], vec![SeqId::default()]] {
+            let missing = BlastDefline {
+                title: b"title".to_vec(),
+                taxid: 7,
+                seq_ids,
+                ..Default::default()
+            };
+            let valid = BlastDefline {
+                seq_ids: vec![SeqId {
+                    seq_id_type: SEQ_GI,
+                    int_id: 42,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let lines = [valid, missing];
+            for include_taxid in [false, true] {
+                let err =
+                    deflines_to_header(&mut init_string(), &lines, include_taxid, 2).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err
+                    .to_string()
+                    .contains("missing BLAST sequence identifier"));
+            }
+        }
+    }
+
+    #[test]
     /// Exercise the header construction (`deflines_to_header` with a
     /// taxid prefix) and the sequence reconstruction path
     /// (`max_block_size`, `next_sequence`, `write_sequence`,
@@ -2289,17 +2461,16 @@ mod tests {
     fn test_blast_header_and_sequence_helpers() {
         let mut hdr_offsets = vec![];
         hdr_offsets.extend_from_slice(&0u32.to_be_bytes());
-        hdr_offsets.extend_from_slice(&10u32.to_be_bytes());
-        hdr_offsets.extend_from_slice(&18u32.to_be_bytes());
+        hdr_offsets.extend_from_slice(&37u32.to_be_bytes());
         let hdr_path = write_temp_file(
             "blast_hdr_blocks",
             &[
                 0x30, 0x80, 0x30, 0x80, 0xA0, 0x80, 0x1A, 0x01, b'a', 0x00, 0x00, 0xA1, 0x80, 0x30,
                 0x80, 0xAB, 0x80, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xA2, 0x80,
-                0x02, 0x01, 0x07, 0x00, 0x00, 0x00, 0x00,
+                0x02, 0x01, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             ],
         );
-        let mut hdr = init_hdr_data(hdr_path.to_str().unwrap(), &mut hdr_offsets, 2).unwrap();
+        let mut hdr = init_hdr_data(hdr_path.to_str().unwrap(), &mut hdr_offsets, 1).unwrap();
         assert_eq!(get_deflines(&mut hdr).unwrap(), 1);
         free_hdr_data(&mut hdr);
         std::fs::remove_file(hdr_path).unwrap();
@@ -2309,6 +2480,11 @@ mod tests {
         defline.title = b"a".to_vec();
         defline.taxid = 7;
         defline.seq_ids.push(SeqId {
+            seq_id_type: SEQ_GI,
+            int_id: 1,
+            ..Default::default()
+        });
+        defline.seq_ids.push(SeqId {
             text_id: TextSeqId {
                 acc: b"ACC".to_vec(),
                 ver: 2,
@@ -2317,7 +2493,7 @@ mod tests {
             seq_id_type: SEQ_GENBANK,
             ..Default::default()
         });
-        deflines_to_header(&mut header, &[defline], true, 1);
+        deflines_to_header(&mut header, &[defline], true, 1).unwrap();
         assert_eq!(c_string_bytes(&mut header), b">kraken:taxid|7|ACC.2 a");
 
         let mut seq_offsets = vec![];
@@ -2327,7 +2503,7 @@ mod tests {
         amb_offsets.extend_from_slice(&2u32.to_be_bytes());
         amb_offsets.extend_from_slice(&2u32.to_be_bytes());
         let seq_path = write_temp_file("blast_seq_blocks", &[0, 0b00_01_10_11, 0b00_00_00_00]);
-        let mut seq = init_seq_data(seq_path.to_str().unwrap(), 8, 8).unwrap();
+        let mut seq = init_seq_data(seq_path.to_str().unwrap(), 3).unwrap();
         let idx = BlastIdxData {
             idx_file: File::open(&seq_path).unwrap(),
             fmt_version: 0,
@@ -2343,7 +2519,7 @@ mod tests {
             seq_arr: seq_offsets,
             amb_arr: amb_offsets,
         };
-        assert_eq!(max_block_size(&idx.seq_arr, 2), 2);
+        assert_eq!(max_block_size(&idx.seq_arr, 1).unwrap(), 2);
         assert!(!has_ambiguous_data(2, 2));
         assert_eq!(next_sequence(&mut seq, &idx).unwrap(), 0);
         assert_eq!(string_data(&seq.seq), b"ACGT");
@@ -2358,13 +2534,231 @@ mod tests {
     }
 
     #[test]
-    /// Spot-check the protein-header fallback (`extract_readable_header`)
-    /// and the `NCBI2na` / `NCBIstdaa` decoders.
-    fn test_extract_readable_header_and_ncbi_decode() {
-        assert_eq!(extract_readable_header(b"\x00foo bar\x01z"), "foo bar");
+    fn test_ncbi_decode() {
         assert_eq!(decode_ncbi2na(&[0b00_01_10_11], 4), b"ACGT");
-        assert_eq!(ncbi_aa_decode(1), b'A');
-        assert_eq!(ncbi_aa_decode(255), b'X');
+        assert_eq!(ncbi_aa_decode(1).unwrap(), b'A');
+        assert_eq!(ncbi_aa_decode(21).unwrap(), b'X');
+        assert!(ncbi_aa_decode(28).is_err());
+        assert!(ncbi_aa_decode(255).is_err());
+    }
+
+    fn reject_unindexed_data(base: &std::path::Path, out: &std::path::Path, extensions: [&str; 2]) {
+        let previous = std::fs::read(out).unwrap();
+        for extension in extensions {
+            let path = base.with_extension(extension);
+            let data = std::fs::read(&path).unwrap();
+            std::fs::write(&path, [&data[..], &[0]].concat()).unwrap();
+            let error =
+                blast_to_fasta(base.to_str().unwrap(), out.to_str().unwrap(), false).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(out).unwrap(), previous);
+            std::fs::write(path, data).unwrap();
+        }
+    }
+
+    #[test]
+    fn protein_v5_reads_lmdb_taxid_and_terminator() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("volume");
+        let out = dir.path().join("out");
+        let header = [
+            0x30, 0x80, 0x30, 0x80, 0xa0, 0x80, 0x1a, 1, b'a', 0, 0, 0xa1, 0x80, 0x30, 0x80, 0xab,
+            0x80, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0xa2, 0x80, 2, 1, 7, 0, 0, 0, 0, 0, 0,
+        ];
+        let index: Vec<_> = [
+            5,
+            1,
+            0,
+            0,
+            4,
+            u32::from_be_bytes(*b"lmdb"),
+            0,
+            1,
+            3u32.swap_bytes(),
+            0,
+            3,
+            0,
+            header.len() as u32,
+            1,
+            5,
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+        std::fs::write(base.with_extension("pin"), &index).unwrap();
+        std::fs::write(base.with_extension("phr"), header).unwrap();
+        let psq = base.with_extension("psq");
+        std::fs::write(&psq, [0, 1, 2, 3, 0]).unwrap();
+        let convert = |taxid| blast_to_fasta(base.to_str().unwrap(), out.to_str().unwrap(), taxid);
+        assert_eq!(
+            crate::cli::run_cli_from([
+                "kraken2",
+                "blast2fasta",
+                "--input",
+                base.to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+                "--include-taxid",
+            ]),
+            0
+        );
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b">kraken:taxid|7|gi|1| a\nABC\n"
+        );
+        convert(false).unwrap();
+        reject_unindexed_data(&base, &out, ["phr", "psq"]);
+        assert_eq!(std::fs::read(&out).unwrap(), b">gi|1| a\nABC\n");
+        for byte in [0, b'\r', b'\n', 0xff] {
+            let mut bad_title = header;
+            bad_title[8] = byte;
+            std::fs::write(base.with_extension("phr"), bad_title).unwrap();
+            assert_eq!(
+                convert(true).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(std::fs::read(&out).unwrap(), b">gi|1| a\nABC\n");
+        }
+        std::fs::write(base.with_extension("phr"), header).unwrap();
+        std::fs::write(&psq, [0, 1, 255, 3, 0]).unwrap();
+        assert_eq!(
+            convert(true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b">gi|1| a\nABC\n");
+        std::fs::write(&psq, [0, 1, 2, 3, 0]).unwrap();
+        let mut inconsistent = index.clone();
+        inconsistent[32..40].copy_from_slice(&4u64.to_le_bytes());
+        std::fs::write(base.with_extension("pin"), inconsistent).unwrap();
+        assert_eq!(
+            convert(true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b">gi|1| a\nABC\n");
+        let mut shifted = index.clone();
+        shifted[52..56].copy_from_slice(&2u32.to_be_bytes());
+        std::fs::write(base.with_extension("pin"), shifted).unwrap();
+        assert_eq!(
+            convert(true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::write(base.with_extension("pin"), &index).unwrap();
+        std::fs::write(&psq, [1, 1, 2, 3, 0]).unwrap();
+        assert_eq!(
+            convert(true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b">gi|1| a\nABC\n");
+        std::fs::write(&psq, [0, 1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            convert(true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&out).unwrap(), b">gi|1| a\nABC\n");
+        std::fs::write(&psq, [0, 1, 2, 3]).unwrap();
+        assert_eq!(
+            convert(true).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        std::fs::write(base.with_extension("pin"), &index[..index.len() - 1]).unwrap();
+        assert_eq!(
+            convert(true).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn one_record_blast_volume_produces_text_fasta() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("volume");
+        let out = dir.path().join("out");
+        let header = [
+            0x30, 0x80, 0x30, 0x80, 0xa0, 0x80, 0x1a, 1, b'a', 0, 0, 0xa1, 0x80, 0x30, 0x80, 0xab,
+            0x80, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0xa2, 0x80, 2, 1, 7, 0, 0, 0, 0, 0, 0,
+        ];
+        let index: Vec<_> = [
+            5,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            4u32.swap_bytes(),
+            0,
+            4,
+            0,
+            header.len() as u32,
+            1,
+            3,
+            3,
+            3,
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+        // The metadata maximum must never determine the allocation.
+        let mut index = index;
+        index[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
+        std::fs::write(base.with_extension("nin"), &index).unwrap();
+        std::fs::write(base.with_extension("nhr"), header).unwrap();
+        std::fs::write(base.with_extension("nsq"), [0, 0x1b, 0]).unwrap();
+        let args = [
+            "blast_to_fasta".to_string(),
+            format!("-o{}", out.display()),
+            "-stw3".to_string(),
+            base.display().to_string(),
+        ];
+        blast_to_fasta_main(&args).unwrap();
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b">kraken:taxid|7|gi|1| a\nACG\nT\n"
+        );
+        blast_to_fasta(base.to_str().unwrap(), out.to_str().unwrap(), true).unwrap();
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b">kraken:taxid|7|gi|1| a\nACGT\n"
+        );
+        // V4 omits the volume number and LMDB filename.
+        let mut v4 = index.clone();
+        v4[3] = 4;
+        v4.drain(16..20);
+        v4.drain(8..12);
+        std::fs::write(base.with_extension("nin"), &v4).unwrap();
+        blast_to_fasta(base.to_str().unwrap(), out.to_str().unwrap(), true).unwrap();
+        reject_unindexed_data(&base, &out, ["nhr", "nsq"]);
+        std::fs::write(base.with_extension("nsq"), [0, 0x1b, 1]).unwrap();
+        assert_eq!(
+            blast_to_fasta_main(&args).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b">kraken:taxid|7|gi|1| a\nACGT\n"
+        );
+        std::fs::write(base.with_extension("nsq"), [0, 0x1b, 0]).unwrap();
+        std::fs::write(base.with_extension("nin"), &index).unwrap();
+        for index in [0, 1, 5, 9, 11, 29, 32] {
+            let mut corrupted = header;
+            corrupted[index] = 0xff;
+            std::fs::write(base.with_extension("nhr"), corrupted).unwrap();
+            assert_eq!(
+                blast_to_fasta_main(&args).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(
+                std::fs::read(&out).unwrap(),
+                b">kraken:taxid|7|gi|1| a\nACGT\n"
+            );
+        }
+        std::fs::write(base.with_extension("nhr"), &header[..12]).unwrap();
+        assert_eq!(
+            blast_to_fasta_main(&args).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        std::fs::write(base.with_extension("nhr"), header).unwrap();
+        std::fs::write(base.with_extension("nsq"), [0, 0x1b]).unwrap();
+        assert!(blast_to_fasta_main(&args).is_err());
     }
 
     #[test]

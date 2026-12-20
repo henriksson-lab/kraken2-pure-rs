@@ -2,6 +2,7 @@ use crate::hyperloglog::HyperLogLogPlusMinus;
 use std::collections::HashSet;
 
 /// ReadCounts with HyperLogLog for distinct k-mer estimation (default mode).
+/// Infallible counter operations saturate at `u64::MAX`.
 #[derive(Clone, Default)]
 pub struct ReadCounts {
     pub n_reads: u64,
@@ -22,7 +23,7 @@ impl ReadCounts {
 
     /// Increment the read counter by one. Mirrors C++ `incrementReadCount()`.
     pub fn increment_read_count(&mut self) {
-        self.n_reads += 1;
+        self.n_reads = self.n_reads.saturating_add(1);
     }
 
     /// Total number of k-mers observed (with multiplicity).
@@ -38,16 +39,23 @@ impl ReadCounts {
     /// Record a k-mer: bumps the total count and inserts it into the HLL
     /// sketch used for the distinct-k-mer estimate.
     pub fn add_kmer(&mut self, kmer: u64) {
-        self.n_kmers += 1;
+        self.n_kmers = self.n_kmers.saturating_add(1);
         self.kmers.insert(kmer);
     }
 
     /// Combine another counter into this one — used to aggregate per-thread
     /// counters at the end of classification. Mirrors C++ `operator+=`.
     pub fn merge(&mut self, other: &ReadCounts) {
-        self.n_reads += other.n_reads;
-        self.n_kmers += other.n_kmers;
-        self.kmers.merge(&other.kmers);
+        self.n_reads = self.n_reads.saturating_add(other.n_reads);
+        self.n_kmers = self.n_kmers.saturating_add(other.n_kmers);
+        // An empty clade accumulator has no precision of its own yet.
+        if other.kmers.n_observed() != 0 {
+            if self.kmers.n_observed() == 0 {
+                self.kmers.clone_from(&other.kmers);
+            } else {
+                self.kmers.merge(&other.kmers);
+            }
+        }
     }
 }
 
@@ -60,6 +68,7 @@ impl std::ops::AddAssign for ReadCounts {
 }
 
 /// ReadCounts with exact counting via HashSet (when EXACT_COUNTING is needed).
+/// Infallible counter operations saturate at `u64::MAX`.
 #[derive(Clone, Default)]
 pub struct ReadCountsExact {
     pub n_reads: u64,
@@ -80,7 +89,7 @@ impl ReadCountsExact {
 
     /// Increment the read counter by one.
     pub fn increment_read_count(&mut self) {
-        self.n_reads += 1;
+        self.n_reads = self.n_reads.saturating_add(1);
     }
 
     /// Total number of k-mers observed (with multiplicity).
@@ -96,7 +105,7 @@ impl ReadCountsExact {
     /// Record a k-mer: bumps the total count and inserts it into the
     /// exact-set of distinct k-mers.
     pub fn add_kmer(&mut self, kmer: u64) {
-        self.n_kmers += 1;
+        self.n_kmers = self.n_kmers.saturating_add(1);
         self.kmers.insert(kmer);
     }
 
@@ -104,8 +113,8 @@ impl ReadCountsExact {
     /// `operator+=` plus the set-union overload at the bottom of
     /// `readcounts.h`.
     pub fn merge(&mut self, other: &ReadCountsExact) {
-        self.n_reads += other.n_reads;
-        self.n_kmers += other.n_kmers;
+        self.n_reads = self.n_reads.saturating_add(other.n_reads);
+        self.n_kmers = self.n_kmers.saturating_add(other.n_kmers);
         self.kmers.extend(&other.kmers);
     }
 }
@@ -115,3 +124,27 @@ pub type ReadCounter = ReadCounts;
 
 /// Map from taxid to read counters.
 pub type TaxonCounters = std::collections::BTreeMap<u64, ReadCounter>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn repeated_merges_do_not_wrap_totals() {
+        let mut sketch = ReadCounts::new();
+        let mut exact = ReadCountsExact::new();
+        sketch.increment_read_count();
+        exact.increment_read_count();
+        sketch.add_kmer(42);
+        exact.add_kmer(42);
+        for _ in 0..64 {
+            sketch.merge(&sketch.clone());
+            exact.merge(&exact.clone());
+        }
+        assert_eq!(sketch.read_count(), u64::MAX);
+        assert_eq!(exact.read_count(), u64::MAX);
+        assert_eq!(sketch.kmer_count(), u64::MAX);
+        assert_eq!(exact.kmer_count(), u64::MAX);
+        assert_eq!(sketch.distinct_kmer_count(), 1);
+        assert_eq!(exact.distinct_kmer_count(), 1);
+    }
+}

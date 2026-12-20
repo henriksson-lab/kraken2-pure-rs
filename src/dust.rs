@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -12,19 +11,20 @@ const DEFAULT_WINDOW_SIZE: i32 = 64;
 const DEFAULT_THRESHOLD: i32 = 20;
 const DEFAULT_LINE_WIDTH: usize = 72;
 const DEFAULT_BATCH_SIZE: usize = 64;
+const INPUT_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PerfectInterval {
-    pub start: i32,
-    pub finish: i32,
+    pub start: i64,
+    pub finish: i64,
     pub left: i32,
-    pub right: i32,
+    pub right: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaskRange {
-    pub start: i32,
-    pub finish: i32,
+    pub start: i64,
+    pub finish: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -35,8 +35,9 @@ pub struct SDust {
     pub seq: Sequence,
     pub cw: [i32; 64],
     pub cv: [i32; 64],
-    pub rw: i32,
-    pub rv: i32,
+    // A window with n equal triplets contributes n*(n-1)/2.
+    pub rw: i64,
+    pub rv: i64,
     pub l: i32,
     pub window_size: i32,
     pub threshold: i32,
@@ -76,8 +77,8 @@ impl SDust {
     /// the default lowercase-masking policy with a fixed character.
     pub fn new(window_size: i32, threshold: i32, replace_masked_with: Option<u8>) -> Self {
         Self {
-            window_size,
-            threshold,
+            window_size: window_size.max(3),
+            threshold: threshold.max(0),
             replace_masked_with,
             ..Default::default()
         }
@@ -102,12 +103,13 @@ impl SDust {
     /// `-r/--replace-masked-with` to use a fixed character (e.g. `N`).
     fn process_masked_nucleotide(&self, c: u8) -> u8 {
         self.replace_masked_with
+            .filter(u8::is_ascii)
             .unwrap_or_else(|| c.to_ascii_lowercase())
     }
 }
 
 /// Map an ASCII nucleotide byte to a 2-bit code: A/a=0, C/c=1, G/g=2,
-/// T/t/U/u=3, and anything else (including N and IUPAC ambiguity codes) to 4
+/// T/t=3, and anything else (including N and IUPAC ambiguity codes) to 4
 /// to signal "not a valid DNA base". Mirrors the `asc2dna` lookup table in
 /// the original C++.
 fn asc2dna(c: u8) -> u8 {
@@ -115,7 +117,7 @@ fn asc2dna(c: u8) -> u8 {
         b'A' | b'a' => 0,
         b'C' | b'c' => 1,
         b'G' | b'g' => 2,
-        b'T' | b't' | b'U' | b'u' => 3,
+        b'T' | b't' => 3,
         _ => 4,
     }
 }
@@ -149,28 +151,28 @@ pub fn stricasecmp(s1: &str, s2: &str) -> bool {
 /// amortised constant time per base.
 pub fn shift_window(sd: &mut SDust, t: i32) {
     let mut s;
-    if sd.kmers.len() as i32 >= sd.window_size - 2 {
+    if sd.kmers.len() as i32 >= sd.window_size.max(3) - 2 {
         s = sd.kmers.pop_front().unwrap();
         sd.cw[s as usize] -= 1;
-        sd.rw -= sd.cw[s as usize];
+        sd.rw -= i64::from(sd.cw[s as usize]);
         if sd.l > sd.kmers.len() as i32 {
             sd.l -= 1;
             sd.cv[s as usize] -= 1;
-            sd.rv -= sd.cv[s as usize];
+            sd.rv -= i64::from(sd.cv[s as usize]);
         }
     }
     sd.kmers.push_back(t);
     sd.l += 1;
-    sd.rw += sd.cw[t as usize];
+    sd.rw += i64::from(sd.cw[t as usize]);
     sd.cw[t as usize] += 1;
-    sd.rv += sd.cv[t as usize];
+    sd.rv += i64::from(sd.cv[t as usize]);
     sd.cv[t as usize] += 1;
-    if sd.cv[t as usize] * 10 > sd.threshold * 2 {
+    if i64::from(sd.cv[t as usize]) * 10 > i64::from(sd.threshold) * 2 {
         loop {
             let idx = sd.kmers.len() - sd.l as usize;
             s = sd.kmers[idx];
             sd.cv[s as usize] -= 1;
-            sd.rv -= sd.cv[s as usize];
+            sd.rv -= i64::from(sd.cv[s as usize]);
             sd.l -= 1;
             if s == t {
                 break;
@@ -183,7 +185,8 @@ pub fn shift_window(sd: &mut SDust, t: i32) {
 /// `ranges`, merging adjacent or overlapping intervals with the previous
 /// range. Called once per window-step; intervals whose `start < window_start`
 /// are committed and removed from `perfect_intervals`.
-pub fn save_masked_regions(sd: &mut SDust, window_start: i32) {
+pub fn save_masked_regions(sd: &mut SDust, window_start: impl Into<i64>) {
+    let window_start = window_start.into();
     let mut saved = false;
     if sd.perfect_intervals.is_empty() || sd.perfect_intervals.last().unwrap().start >= window_start
     {
@@ -223,36 +226,43 @@ pub fn save_masked_regions(sd: &mut SDust, window_start: i32) {
 /// `right * 10 > threshold * length` and it dominates any previously stored
 /// interval at the same anchor. Caller must have already ensured the current
 /// window is above threshold (`rw * 10 > l * threshold`).
-pub fn find_perfect(sd: &mut SDust, window_start: i32) {
+pub fn find_perfect(sd: &mut SDust, window_start: impl Into<i64>) {
+    let window_start = window_start.into();
     let mut cv = sd.cv;
     let mut max_left = 0;
-    let mut max_right = 0;
+    let mut max_right = 0i64;
     let mut new_left;
     let mut new_right = sd.rv;
 
     for i in (0..=(sd.kmers.len() as i32 - sd.l - 1)).rev() {
         let kmer = sd.kmers[i as usize];
-        new_right += cv[kmer as usize];
+        new_right += i64::from(cv[kmer as usize]);
         cv[kmer as usize] += 1;
         new_left = sd.kmers.len() as i32 - i - 1;
-        if new_right * 10 > sd.threshold * new_left {
+        if i128::from(new_right) * 10 > i128::from(sd.threshold) * i128::from(new_left) {
             let mut j = 0usize;
             while j < sd.perfect_intervals.len()
-                && sd.perfect_intervals[j].start >= i + window_start
+                && sd.perfect_intervals[j].start >= i64::from(i) + window_start
             {
                 let p = sd.perfect_intervals[j];
-                if max_right == 0 || p.right * max_left > max_right * p.left {
+                if max_right == 0
+                    || i128::from(p.right) * i128::from(max_left)
+                        > i128::from(max_right) * i128::from(p.left)
+                {
                     max_left = p.left;
                     max_right = p.right;
                 }
                 j += 1;
             }
-            if max_right == 0 || new_right * max_left >= max_right * new_left {
+            if max_right == 0
+                || i128::from(new_right) * i128::from(max_left)
+                    >= i128::from(max_right) * i128::from(new_left)
+            {
                 max_left = new_left;
                 max_right = new_right;
                 let p = PerfectInterval {
-                    start: i + window_start,
-                    finish: sd.kmers.len() as i32 + 2 + window_start,
+                    start: i64::from(i) + window_start,
+                    finish: sd.kmers.len() as i64 + 2 + window_start,
                     left: new_left,
                     right: new_right,
                 };
@@ -270,18 +280,18 @@ pub fn find_perfect(sd: &mut SDust, window_start: i32) {
 /// recorded relative to the start of the slice.
 pub fn run_symmetric_dust(sd: &mut SDust, seq: &mut [u8], size: usize, _offset: i32) {
     let mut triplet = 0i32;
-    let mut window_start = 0i32;
-    let mut l = 0i32;
+    let mut window_start = 0i64;
+    let mut l = 0i64;
     for &base_char in seq.iter().take(size) {
         let base = asc2dna(base_char);
         if base < 4 {
             l += 1;
             triplet = ((triplet << 2) | i32::from(base)) & 63;
             if l >= 3 {
-                window_start = (l - sd.window_size).max(0);
+                window_start = (l - i64::from(sd.window_size.max(3))).max(0);
                 save_masked_regions(sd, window_start);
                 shift_window(sd, triplet);
-                if sd.rw * 10 > sd.l * sd.threshold {
+                if i128::from(sd.rw) * 10 > i128::from(sd.l) * i128::from(sd.threshold) {
                     find_perfect(sd, window_start);
                 }
             }
@@ -297,6 +307,23 @@ pub fn run_symmetric_dust(sd: &mut SDust, seq: &mut [u8], size: usize, _offset: 
 /// `width` characters per line. The optional comment is appended to the
 /// header line separated by a single space.
 pub fn print_fasta(seq: &Sequence, out: &mut dyn Write, width: usize) -> io::Result<()> {
+    if width == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "width must be positive",
+        ));
+    }
+    // Wrapping can promote a marker inside a sequence to the first byte
+    // of a line, which changes how a subsequent FASTA reader parses it.
+    if !crate::download::valid_fasta_header(&seq.header)
+        || seq.comment.contains(['\0', '\r', '\n'])
+        || !crate::download::valid_fasta_line(&seq.seq)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid masked FASTA record",
+        ));
+    }
     write!(out, ">{}", seq.header)?;
     if !seq.comment.is_empty() {
         write!(out, " {}", seq.comment)?;
@@ -314,13 +341,19 @@ pub fn print_fasta(seq: &Sequence, out: &mut dyn Write, width: usize) -> io::Res
 }
 
 /// Mask the sequence held in `sd.seq` in place. Splits the sequence at
-/// invalid bases (N and other non-ACGTU bytes), uppercases each run of valid
+/// invalid bases (N and other non-ACGT bytes), uppercases each run of valid
 /// DNA, runs symmetric DUST over the run, then rewrites each computed range
 /// using `process_masked_nucleotide`. The internal state is reset between
 /// runs so the same `SDust` can process multiple contiguous regions of one
 /// record.
 pub fn mask(sd: &mut SDust) -> &mut SDust {
     let mut seq_bytes = std::mem::take(&mut sd.seq.seq).into_bytes();
+    mask_bytes(sd, &mut seq_bytes);
+    sd.seq.seq = String::from_utf8(seq_bytes).expect("masking changes only ASCII bytes");
+    sd
+}
+
+fn mask_bytes(sd: &mut SDust, seq_bytes: &mut [u8]) {
     let mut i = 0usize;
     while i < seq_bytes.len() {
         if asc2dna(seq_bytes[i]) != 4 {
@@ -343,8 +376,6 @@ pub fn mask(sd: &mut SDust) -> &mut SDust {
         }
         i += 1;
     }
-    sd.seq.seq = String::from_utf8(seq_bytes).expect("masked sequence should stay ASCII");
-    sd
 }
 
 /// Build a fresh `SDust` with the supplied parameters, hand it ownership of
@@ -362,12 +393,28 @@ fn mask_owned(
     sd.seq
 }
 
+fn validate_mask_paths(infile: &str, outfile: &str) -> io::Result<()> {
+    // Regular output files are staged, so in-place masking is supported.
+    // Appending directly to an input through stdout can feed it back forever.
+    let mut stream = crate::utilities::is_stdout_path(outfile);
+    if !stream {
+        match std::fs::metadata(outfile) {
+            Ok(meta) => stream = !meta.is_file(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if stream {
+        let input = if infile == "/dev/stdin" { "-" } else { infile };
+        crate::utilities::check_output_paths(&[input.to_owned()], &[outfile])?;
+    }
+    Ok(())
+}
+
 /// CLI entry point for `k2mask`. Parses arguments (window, threshold, in/out
 /// paths, output format, thread count, replacement character), reads FASTA
-/// records in batches, masks each batch on a rayon thread pool when threads
-/// > 1, and writes wrapped FASTA output. Equivalent to `main()` in the
-/// original `k2mask.cc`; `threads` is interpreted as `n-1` workers + the
-/// caller thread driving I/O, matching the C++ behaviour.
+/// records in batches, and writes wrapped FASTA output. With multiple
+/// threads, the caller drives I/O and waits while the pool masks each batch.
 pub fn k2mask_main(args: &[String]) -> io::Result<()> {
     let prog = args.first().map(String::as_str).unwrap_or("k2mask");
     let mut line_width = DEFAULT_LINE_WIDTH;
@@ -378,41 +425,60 @@ pub fn k2mask_main(args: &[String]) -> io::Result<()> {
     let mut threshold = DEFAULT_THRESHOLD;
     let mut replace_masked_with: Option<u8> = None;
 
+    let args = crate::utilities::expand_options(
+        args,
+        "WTiowftr",
+        &[
+            ("window", 'W'),
+            ("level", 'T'),
+            ("in", 'i'),
+            ("out", 'o'),
+            ("width", 'w'),
+            ("outfmt", 'f'),
+            ("threads", 't'),
+            ("replace-masked-with", 'r'),
+            ("help", 'h'),
+        ],
+    )?;
     let mut i = 1usize;
     while i < args.len() {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, usage(prog));
         match args[i].as_str() {
-            "-W" | "--window" => {
+            "-W" => {
                 i += 1;
                 window_size = args
                     .get(i)
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(window_size);
+                    .filter(|&w| w >= 3)
+                    .ok_or_else(invalid)?;
             }
-            "-T" | "--level" => {
+            "-T" => {
                 i += 1;
                 threshold = args
                     .get(i)
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(threshold);
+                    .filter(|&t| t >= 0)
+                    .ok_or_else(invalid)?;
             }
-            "-i" | "--in" => {
+            "-i" => {
                 i += 1;
-                infile = args.get(i).cloned().unwrap_or_else(|| infile.clone());
+                infile = args[i].clone();
             }
-            "-o" | "--out" => {
+            "-o" => {
                 i += 1;
-                outfile = args.get(i).cloned().unwrap_or_else(|| outfile.clone());
+                outfile = args[i].clone();
             }
-            "-w" | "--width" => {
+            "-w" => {
                 i += 1;
                 line_width = args
                     .get(i)
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(DEFAULT_LINE_WIDTH);
+                    .filter(|&w| w > 0)
+                    .ok_or_else(invalid)?;
             }
-            "-f" | "--outfmt" => {
+            "-f" => {
                 i += 1;
-                let arg = args.get(i).map(String::as_str).unwrap_or("fasta");
+                let arg = args[i].as_str();
                 if !stricasecmp(arg, "fasta") {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -420,22 +486,31 @@ pub fn k2mask_main(args: &[String]) -> io::Result<()> {
                     ));
                 }
             }
-            "-t" | "--threads" => {
+            "-t" => {
                 i += 1;
-                threads = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1);
+                threads = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n| (1..=rayon::max_num_threads()).contains(n))
+                    .ok_or_else(invalid)?;
             }
-            "-r" | "--replace-masked-with" => {
+            "-r" => {
                 i += 1;
-                let arg = args.get(i).map(String::as_str).unwrap_or_default();
-                if arg.len() != 1 {
+                let arg = args[i].as_str();
+                // Wrapped output may put this character at the start of a
+                // line. Do not let a mask create a header or comment.
+                if arg.len() != 1
+                    || !arg.as_bytes()[0].is_ascii_graphic()
+                    || matches!(arg.as_bytes()[0], b'>' | b'@' | b'+' | b';' | b'#')
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("{prog}: -r expects a single character, {arg} given."),
+                        format!("{prog}: -r expects a single printable FASTA sequence character"),
                     ));
                 }
                 replace_masked_with = Some(arg.as_bytes()[0]);
             }
-            "-h" | "--help" => {
+            "-h" => {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, usage(prog)));
             }
             _ => {
@@ -445,59 +520,233 @@ pub fn k2mask_main(args: &[String]) -> io::Result<()> {
         i += 1;
     }
 
-    let mut out: Box<dyn Write> = if outfile == "/dev/stdout" {
-        Box::new(io::stdout())
-    } else {
-        Box::new(File::create(&outfile)?)
-    };
+    validate_mask_paths(&infile, &outfile)?;
     let mut reader = if infile == "/dev/stdin" {
         BatchSequenceReader::new(None)?
     } else {
         BatchSequenceReader::new(Some(&infile))?
     };
 
-    let worker_threads = threads.saturating_sub(1).max(1);
-    while reader.load_batch(DEFAULT_BATCH_SIZE.max(worker_threads)) {
-        let mut batch = Vec::new();
-        while let Some(seq) = reader.next_sequence() {
-            batch.push(seq.clone());
-        }
-        let processed: Vec<Sequence> = if threads > 1 && batch.len() > 1 {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(worker_threads)
-                .build()
-                .map_err(|e| io::Error::other(e.to_string()))?
-                .install(|| {
+    crate::utilities::write_converted_file(&outfile, |out| {
+        // The caller waits in pool.install, so all requested threads can mask.
+        let worker_threads = threads;
+        let pool = (threads > 1)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(worker_threads)
+                    .build()
+            })
+            .transpose()
+            .map_err(io::Error::other)?;
+        while reader.load_bounded_batch(DEFAULT_BATCH_SIZE.max(worker_threads), INPUT_BLOCK_BYTES) {
+            let batch: Vec<_> = std::iter::from_fn(|| reader.take_sequence()).collect();
+            let processed: Vec<Sequence> = if let Some(pool) = &pool {
+                pool.install(|| {
                     batch
                         .into_par_iter()
                         .map(|seq| mask_owned(seq, window_size, threshold, replace_masked_with))
                         .collect()
                 })
-        } else {
-            batch
-                .into_iter()
-                .map(|seq| mask_owned(seq, window_size, threshold, replace_masked_with))
-                .collect()
-        };
-        for seq in &processed {
-            print_fasta(seq, &mut out, line_width)?;
+            } else {
+                batch
+                    .into_iter()
+                    .map(|seq| mask_owned(seq, window_size, threshold, replace_masked_with))
+                    .collect()
+            };
+            for seq in &processed {
+                print_fasta(seq, out, line_width)?;
+            }
         }
-    }
-    out.flush()
+        reader.finish()
+    })
 }
 
 /// Compatibility wrapper retained for existing callers.
 pub fn mask_low_complexity(seq: &mut [u8], threshold: usize) {
-    let original = std::str::from_utf8(seq).expect("mask_low_complexity expects ASCII DNA input");
-    let mut sd = SDust::new(DEFAULT_WINDOW_SIZE, threshold as i32, None);
-    sd.seq.seq = original.to_string();
-    mask(&mut sd);
-    seq.copy_from_slice(sd.seq.seq.as_bytes());
+    let threshold = i32::try_from(threshold).unwrap_or(i32::MAX);
+    let mut sd = SDust::new(DEFAULT_WINDOW_SIZE, threshold, None);
+    mask_bytes(&mut sd, seq);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_accepts_long_and_attached_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        let output = dir.path().join("output");
+        std::fs::write(&input, ">seq\nACGTACGT\n").unwrap();
+        assert!(k2mask_main(&[
+            "k2mask".into(),
+            format!("-t{}", rayon::max_num_threads() + 1)
+        ])
+        .is_err());
+        for flags in ["-width 4", "--width=4", "-w4", "-w 4"] {
+            let mut args = vec![
+                "k2mask".to_string(),
+                format!("-in={}", input.display()),
+                format!("-o{}", output.display()),
+            ];
+            args.extend(flags.split_whitespace().map(str::to_owned));
+            k2mask_main(&args).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&output).unwrap(),
+                ">seq\nACGT\nACGT\n"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_replacement_cannot_change_record_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        let output = dir.path().join("output");
+        std::fs::write(&input, format!(">id\n{}\n", "A".repeat(80))).unwrap();
+        std::fs::write(&output, "previous").unwrap();
+        let run = |symbol: &str| {
+            k2mask_main(&[
+                "k2mask".into(),
+                format!("-i{}", input.display()),
+                format!("-o{}", output.display()),
+                "-r".into(),
+                symbol.into(),
+            ])
+        };
+        for symbol in [">", "@", "+", ";", "#", " ", "\t", "\r", "\n", "\0", "\x7f"] {
+            assert_eq!(run(symbol).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read(&output).unwrap(), b"previous");
+        }
+        for symbol in ["N", "x", "X", "*", "-"] {
+            run(symbol).unwrap();
+            let masked = std::fs::read_to_string(&output).unwrap();
+            assert!(masked.lines().nth(1).unwrap().contains(symbol));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mask_rejects_shared_fifo_before_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let link = dir.path().join("link");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::hard_link(&pipe, &link).unwrap();
+        let error =
+            validate_mask_paths(pipe.to_str().unwrap(), link.to_str().unwrap()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mask_stages_symlink_to_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        let link = dir.path().join("link");
+        std::fs::write(&input, ">abc\nACGT\n").unwrap();
+        std::os::unix::fs::symlink(&input, &link).unwrap();
+        k2mask_main(&[
+            "k2mask".into(),
+            format!("-i{}", input.display()),
+            format!("-o{}", link.display()),
+        ])
+        .unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(input).unwrap(), b">abc\nACGT\n");
+    }
+
+    #[test]
+    fn mask_keeps_previous_output_if_input_is_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        let output = dir.path().join("output");
+        std::fs::write(&input, "@ok\nACGT\n+\nIIII\n@bad\nACGT\n+\nI\n").unwrap();
+        std::fs::write(&output, "previous").unwrap();
+        let args = [
+            "k2mask".to_string(),
+            format!("-i{}", input.display()),
+            format!("-o{}", output.display()),
+        ];
+        assert!(k2mask_main(&args).is_err());
+        for marker in ['>', '+', '@'] {
+            std::fs::write(&input, format!(">id\nAC{marker}GT\n")).unwrap();
+            let mut wrapped = args.to_vec();
+            wrapped.push("-w2".into());
+            assert_eq!(
+                k2mask_main(&wrapped).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(std::fs::read(output).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn mask_does_not_publish_a_truncated_compressed_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input");
+        let output = dir.path().join("output");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&b">x\nACGT\n".repeat(DEFAULT_BATCH_SIZE + 1))
+            .unwrap();
+        let mut data = gz.finish().unwrap();
+        data.pop();
+        std::fs::write(&input, data).unwrap();
+        std::fs::write(&output, "previous").unwrap();
+        let args = [
+            "k2mask".to_string(),
+            "-t2".to_string(),
+            format!("-i{}", input.display()),
+            format!("-o{}", output.display()),
+        ];
+        assert!(k2mask_main(&args).is_err());
+        assert_eq!(std::fs::read(output).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn uracil_breaks_dust_runs_and_high_thresholds_do_not_overflow() {
+        let mut seq = *b"aaaaauaaaaa";
+        mask_low_complexity(&mut seq, DEFAULT_THRESHOLD as usize);
+        assert_eq!(&seq, b"AAAAAuAAAAA");
+        mask_low_complexity(&mut seq, i32::MAX as usize);
+        assert_eq!(&seq, b"AAAAAuAAAAA");
+    }
+
+    #[test]
+    fn long_record_offsets_do_not_wrap() {
+        let mut sd = SDust::new(64, 0, None);
+        for _ in 0..4 {
+            shift_window(&mut sd, 0);
+        }
+        let start = i64::from(i32::MAX) - 1;
+        find_perfect(&mut sd, start);
+        save_masked_regions(&mut sd, start + 10);
+        assert_eq!(
+            sd.ranges,
+            [MaskRange {
+                start,
+                finish: start + 6
+            }]
+        );
+    }
+
+    #[test]
+    fn large_window_scores_and_thresholds_do_not_wrap() {
+        let mut sd = SDust::new(100_000, i32::MAX, None);
+        let mut data = vec![b'A'; 100_000];
+        let len = data.len();
+        run_symmetric_dust(&mut sd, &mut data, len, 0);
+        assert_eq!(sd.rw, 99_998_i64 * 99_997 / 2);
+        assert_eq!(sd.rw, sd.rv);
+        assert!(sd.ranges.is_empty());
+        let mut data = *b"aaaaaaaaaaaa\xffaaaaaaaaaaaa";
+        mask_low_complexity(&mut data, usize::MAX);
+        assert_eq!(&data, b"AAAAAAAAAAAA\xffAAAAAAAAAAAA");
+    }
 
     #[test]
     fn test_file_exists_and_stricasecmp() {

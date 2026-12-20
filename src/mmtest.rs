@@ -17,6 +17,14 @@ pub fn mmtest_main() -> String {
     out
 }
 
+/// Write the self-test result and propagate any stdout errors.
+pub fn run_mmtest_cli() -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    out.write_all(mmtest_main().as_bytes())?;
+    out.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

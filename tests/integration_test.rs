@@ -11,6 +11,28 @@ fn reference_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reference")
 }
 
+#[test]
+fn mask_rejects_appending_stdout_to_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.fa");
+    let original = b">read\nACGT\n";
+    fs::write(&input, original).unwrap();
+    for stdin in [false, true] {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_k2mask"));
+        if stdin {
+            command.stdin(fs::File::open(&input).unwrap());
+        } else {
+            command.arg("-i").arg(&input);
+        }
+        let result = command
+            .stdout(fs::OpenOptions::new().append(true).open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(fs::read(&input).unwrap(), original);
+    }
+}
+
 /// Test: classify a single sequence using the reference database
 /// and compare output line-for-line against C++ reference.
 #[test]
@@ -124,6 +146,21 @@ fn test_classify_all_matches_reference() {
     // Compare output line by line
     let rust_output = fs::read_to_string(&output_file).unwrap();
     let ref_output = fs::read_to_string(&reference_output).unwrap();
+
+    // NC_007375.1 has one N at zero-based offset 1325. It lies in all
+    // 35 windows starting at 1291..=1325. RC2 calls the last one clean.
+    // Keep the original reference file intact and correct only this run.
+    let ref_output = ref_output
+        .lines()
+        .map(|line| {
+            if line.starts_with("C\tkraken:taxid|488241|NC_007375.1\t") {
+                line.replace("488241:582 A:34 488241:43", "488241:582 A:35 488241:42")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let rust_lines: Vec<&str> = rust_output.trim().lines().collect();
     let ref_lines: Vec<&str> = ref_output.trim().lines().collect();
@@ -283,4 +320,1144 @@ fn test_classify_gzip_input() {
         ref_output.trim(),
         "Gzip input produced different output than uncompressed"
     );
+}
+
+#[test]
+fn test_offline_gtdb_partitions_and_saved_merge() {
+    use std::process::{Command, Output};
+
+    fn run(args: &[&str]) -> Output {
+        let result = Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mirror = temp.path().join("mirror");
+    let release = mirror.join("releases/latest");
+    fs::create_dir_all(&release).unwrap();
+    let taxa = [
+        ("GCF_100000001.1", "d__Archaea;p__Synthetic;s__Alpha"),
+        ("GCF_100000002.1", "d__Bacteria;p__Bacillota;s__Beta"),
+    ];
+    let taxonomy = taxa
+        .iter()
+        .map(|(accession, lineage)| format!("RS_{accession}\t{lineage}\n"))
+        .collect::<String>();
+    let mut random = 17u64;
+    let sequences: Vec<String> = (0..taxa.len())
+        .map(|_| {
+            (0..120)
+                .map(|_| {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    b"ACGT"[(random & 3) as usize] as char
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    for (i, ((accession, _), sequence)) in taxa.iter().zip(&sequences).enumerate() {
+        let fasta = format!(">reference{i} synthetic test record\n{sequence}\n");
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(fasta.len() as u64);
+        header.set_cksum();
+        archive
+            .append_data(
+                &mut header,
+                format!("assemblies/{accession}_genomic.fna"),
+                fasta.as_bytes(),
+            )
+            .unwrap();
+    }
+    // A mixed archive can also contain protein records absent from the DNA taxonomy.
+    let protein = b">other\nMELK\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(protein.len() as u64);
+    header.set_cksum();
+    archive
+        .append_data(
+            &mut header,
+            "assemblies/GCF_999999999.1_protein.faa",
+            &protein[..],
+        )
+        .unwrap();
+    let archive = archive.into_inner().unwrap().finish().unwrap();
+    let files = [
+        ("taxonomy.tsv", taxonomy.as_bytes()),
+        ("gtdb_genomes.tar.gz", archive.as_slice()),
+    ];
+    let mut manifest = String::new();
+    for (name, contents) in files {
+        fs::write(release.join(name), contents).unwrap();
+        // The latest mirror omits the release tag present in the manifest.
+        let listed = name.replace(".tar.gz", "_r226.tar.gz");
+        manifest.push_str(&format!("{:x}  ./{listed}\n", md5::compute(contents)));
+    }
+    fs::write(release.join("MD5SUM.txt"), manifest).unwrap();
+
+    // The database name can also be the staging directory name for downloads.
+    let db = temp.path().join("assets");
+    let database = db.to_str().unwrap();
+    let server = format!("file://{}", mirror.display());
+    let asset = release.join("gtdb_genomes.tar.gz");
+    let alias = temp.path().join("mirror.log");
+    fs::hard_link(&asset, &alias).unwrap();
+    let conflict = Command::new(env!("CARGO_BIN_EXE_kraken2"))
+        .args([
+            "build",
+            "--db",
+            database,
+            "--special",
+            "gtdb",
+            "--gtdb-server",
+            &server,
+            "--gtdb-files",
+            "gtdb_genomes",
+            "--log",
+        ])
+        .arg(&alias)
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert_eq!(fs::read(asset).unwrap(), archive);
+    let log = temp.path().join("build.log");
+    fs::write(&log, "previous\n").unwrap();
+    let result = run(&[
+        "build",
+        "--db",
+        database,
+        "--log",
+        log.to_str().unwrap(),
+        "--max-db-size",
+        "16KiB",
+        "--special",
+        "gtdb",
+        "--gtdb-files",
+        r"gtdb_genomes\.tar\.gz$",
+        "--gtdb-server",
+        &server,
+        "--gtdb-split-database",
+        "--no-masking",
+        "--minimizer-spaces",
+        "0",
+        "-k",
+        "15",
+        "-l",
+        "11",
+        "-c",
+        "4096",
+    ]);
+    assert!(result.stderr.is_empty(), "{:?}", result.stderr);
+    let messages = fs::read_to_string(&log).unwrap();
+    assert!(messages.starts_with("previous\n"));
+    assert!(messages.contains("Finished building"));
+    assert!(messages.contains("Taxonomy parsed and converted"));
+    let failed = Command::new(env!("CARGO_BIN_EXE_kraken2"))
+        .args(["build", "--db", database, "--parts", "-1,2", "--log"])
+        .arg(&log)
+        .args(["--load-factor", "2"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let messages = fs::read_to_string(&log).unwrap();
+    assert!(messages.contains("Error building database"), "{messages}");
+    assert!(!db.join("taxonomy.tsv").exists());
+    assert!(!db.join("gtdb_genomes_r226.tar.gz").exists());
+    assert_eq!(
+        fs::read_to_string(db.join("seqid2taxid.map"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let read = temp.path().join("reads.fa");
+    fs::write(
+        &read,
+        sequences
+            .iter()
+            .enumerate()
+            .map(|(i, seq)| format!(">read{i}\n{seq}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let read = read.to_str().unwrap();
+    let combined = run(&[
+        "classify",
+        "--db",
+        database,
+        "--threads",
+        "4",
+        "--use-names",
+        read,
+    ]);
+    let combined = String::from_utf8(combined.stdout).unwrap();
+    assert!(combined.contains("\tAlpha (taxid "));
+    assert!(combined.contains("\tBeta (taxid "));
+
+    let databases: Vec<_> = (1..=2)
+        .map(|part| db.join(format!("assets_part_{part}")))
+        .collect();
+    let calls: Vec<_> = (1..=2)
+        .map(|part| temp.path().join(format!("part{part}.tsv")))
+        .collect();
+    for (db, out) in databases.iter().zip(&calls) {
+        run(&[
+            "classify",
+            "--db",
+            db.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            read,
+        ]);
+    }
+    // Standalone classification emits tags only for hits discarded by the
+    // group threshold. The RC2 dump stores 32-bit taxids and 64-bit counts.
+    let dump = temp.path().join("counts.bin");
+    let tagged = Command::new(env!("CARGO_BIN_EXE_classify"))
+        .arg("-H")
+        .arg(databases[0].join("hash.k2d"))
+        .arg("-t")
+        .arg(databases[0].join("taxo.k2d"))
+        .arg("-o")
+        .arg(databases[0].join("opts.k2d"))
+        .args(["-g", "999", "-F", "-d"])
+        .arg(&dump)
+        .arg(read)
+        .output()
+        .unwrap();
+    assert!(
+        tagged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tagged.stderr)
+    );
+    assert!(String::from_utf8(tagged.stdout).unwrap().contains("\t*"));
+    let bytes = fs::read(dump).unwrap();
+    assert_eq!(&bytes[..5], b"TC\0\0\x01");
+    assert_eq!(u64::from_le_bytes(bytes[5..13].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(bytes[17..25].try_into().unwrap()), 0);
+    assert!(u64::from_le_bytes(bytes[25..33].try_into().unwrap()) > 0);
+    assert_eq!(bytes[33], 12);
+    assert!(bytes.ends_with(b"TCEND"));
+
+    let database_list = format!("{},{}", databases[0].display(), databases[1].display());
+    let destination = temp.path().join("previous.tsv");
+    let classified = temp.path().join("previous.fa");
+    let unclassified = temp.path().join("previous-u.fa");
+    let input = temp.path().join("bad-input.fa");
+    for path in [&destination, &classified, &unclassified] {
+        fs::write(path, "previous").unwrap();
+    }
+    for contents in [None, Some("bad input\n"), Some("")] {
+        if let Some(text) = contents {
+            fs::write(&input, text).unwrap();
+        }
+        for database in [databases[0].to_str().unwrap(), &database_list] {
+            let result = Command::new(env!("CARGO_BIN_EXE_kraken2"))
+                .args(["classify", "--db", database, "--output"])
+                .arg(&destination)
+                .arg("--classified-out")
+                .arg(&classified)
+                .arg("--unclassified-out")
+                .arg(&unclassified)
+                .arg(&input)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), contents == Some(""));
+            for path in [&destination, &classified, &unclassified] {
+                assert_eq!(fs::read_to_string(path).unwrap(), "previous");
+            }
+        }
+    }
+
+    let report = temp.path().join("merge-report");
+    fs::write(&report, "previous").unwrap();
+    let merge_with_report = |output: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args([
+                "merge-classifications",
+                "--db",
+                &database_list,
+                "--use-names",
+                "--report",
+            ])
+            .arg(&report)
+            .arg("--output")
+            .arg(output)
+            .args(&calls)
+            .output()
+            .unwrap()
+    };
+    assert!(!merge_with_report(temp.path()).status.success());
+    assert_eq!(fs::read(&report).unwrap(), b"previous");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(!merge_with_report(std::path::Path::new("/dev/full"))
+            .status
+            .success());
+        assert_eq!(fs::read(&report).unwrap(), b"previous");
+    }
+    assert!(merge_with_report(&destination).status.success());
+    assert_eq!(fs::read(&destination).unwrap(), combined.as_bytes());
+    assert_ne!(fs::read(&report).unwrap(), b"previous");
+    let log = temp.path().join("merge.log");
+    let saved = run(&[
+        "merge-classifications",
+        "--db",
+        &database_list,
+        "--use-names",
+        calls[0].to_str().unwrap(),
+        calls[1].to_str().unwrap(),
+    ]);
+    assert_eq!(combined.as_bytes(), saved.stdout);
+    assert!(String::from_utf8_lossy(&saved.stderr).contains("2 sequences processed"));
+    let merge_to_file = || {
+        Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args([
+                "merge-classifications",
+                "--db",
+                &database_list,
+                "--use-names",
+                "--log",
+            ])
+            .arg(&log)
+            .arg("--output")
+            .arg(&destination)
+            .args(&calls)
+            .output()
+            .unwrap()
+    };
+    let result = merge_to_file();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&destination).unwrap(), combined);
+    let summary = fs::read_to_string(&log).unwrap();
+    assert!(
+        summary.contains("2 sequences classified (100.00%)"),
+        "{summary}"
+    );
+    assert!(summary.contains("0 sequences unclassified (0.00%)"));
+
+    // Each half independently identifies a different partition.
+    fs::write(read, format!(">both\n{}{}\n", sequences[0], sequences[1])).unwrap();
+    let policy_call = |policy: &str| {
+        let out = run(&[
+            "classify",
+            "--db",
+            &database_list,
+            "--merge-policy",
+            policy,
+            "--use-names",
+            read,
+        ]);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let first = policy_call("first-classified");
+    let last = policy_call("last-classified");
+    assert!(first.contains("\tAlpha (taxid "), "{first}");
+    assert!(last.contains("\tBeta (taxid "), "{last}");
+    assert_eq!(first.split('\t').nth(4), last.split('\t').nth(4));
+
+    let merge = || {
+        Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args(["merge-classifications", "--db", &database_list])
+            .args(&calls)
+            .output()
+            .unwrap()
+    };
+    let saved_calls = fs::read_to_string(&calls[1]).unwrap();
+    for changed in [
+        saved_calls.replacen("read1", "other", 1),
+        saved_calls.replacen("\t120\t", "\t121\t", 1),
+    ] {
+        fs::write(&calls[1], changed).unwrap();
+        let mismatch = merge();
+        assert!(!mismatch.status.success());
+        assert!(mismatch.stdout.is_empty());
+        assert!(!merge_to_file().status.success());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), combined);
+        assert!(fs::read_to_string(&log)
+            .unwrap()
+            .contains("disagree at read"));
+        assert!(String::from_utf8_lossy(&mismatch.stderr).contains("disagree at read"));
+    }
+    fs::write(&calls[1], saved_calls).unwrap();
+    let nodes = databases[1].join("taxonomy/nodes.dmp");
+    // Split GTDB builds can hard-link identical taxonomy files.
+    let contents = fs::read_to_string(&nodes).unwrap();
+    fs::remove_file(&nodes).unwrap();
+    assert!(!merge().status.success());
+    fs::write(&nodes, contents.replacen("3\t|\t1\t|", "3\t|\t2\t|", 1)).unwrap();
+    let conflict = merge();
+    assert!(!conflict.status.success());
+    assert!(conflict.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting parent for taxid 3"));
+    fs::write(&nodes, contents).unwrap();
+    // Cleaning either or both partitions must leave live and saved merges usable.
+    for name in ["names.dmp", "nodes.dmp"] {
+        fs::copy(
+            databases[0].join("taxonomy").join(name),
+            databases[0].join(name),
+        )
+        .unwrap();
+    }
+    for part in &databases {
+        run(&["clean", "--db", part.to_str().unwrap()]);
+        let saved = merge_to_file();
+        assert!(
+            saved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&saved.stderr)
+        );
+        assert_eq!(fs::read(&destination).unwrap(), combined.as_bytes());
+        assert_eq!(policy_call("first-classified"), first);
+        assert_eq!(policy_call("last-classified"), last);
+    }
+}
+
+#[test]
+fn classification_stdin_log_and_mate_flags() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("run.log");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kraken2"));
+    cmd.args(["classify", "--db"])
+        .arg(reference_dir())
+        .arg("--log")
+        .arg(&log)
+        .arg("--interleaved")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b">x/1\nACGT\n>x/2\nTGCA\n")
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert!(result.stdout.starts_with(b"U\tx\t0\t4|4\t"));
+    assert!(result.stderr.is_empty());
+    assert!(fs::read_to_string(log).unwrap().contains("1 sequences"));
+    let conflict = cmd
+        .args(["--paired", "left.fa", "right.fa"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(conflict.stdout.is_empty());
+}
+
+#[test]
+fn classifier_preserves_malformed_records_and_masks_available_scores() {
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let reads = temp.path().join("reads.fq");
+    let out = temp.path().join("unclassified.fq");
+    fs::write(
+        &reads,
+        b"@long\nAC\n+\n!II\n@ok\nGT\n+\nII\n@short\nAA\n+\n!\n",
+    )
+    .unwrap();
+    for threads in ["1", "4"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args(["classify", "--db"])
+            .arg(reference_dir())
+            .args(["-p", threads, "-Q", "10", "--unclassified-out"])
+            .arg(&out)
+            .arg(&reads)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(65));
+        assert_eq!(
+            String::from_utf8(result.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| line.split('\t').nth(1).unwrap())
+                .collect::<Vec<_>>(),
+            ["long", "ok", "short"]
+        );
+        assert_eq!(
+            fs::read(&out).unwrap(),
+            b">long\nxC\n@ok\nGT\n+\nII\n>short\nxA\n"
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("1 further malformed"));
+    }
+}
+
+#[test]
+fn inspect_single_database_includes_metadata_with_or_without_counts() {
+    use std::process::Command;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kraken2"));
+    cmd.args(["inspect", "--db"]).arg(reference_dir());
+    let full = cmd.output().unwrap();
+    let stats = cmd.arg("--skip-counts").output().unwrap();
+    assert!(full.status.success() && stats.status.success());
+    assert!(full.stdout.starts_with(&stats.stdout) && full.stdout.len() > stats.stdout.len());
+    let header = String::from_utf8(stats.stdout).unwrap();
+    assert_eq!(header.lines().count(), 8);
+    assert!(header.lines().all(|line| line.starts_with("# ")));
+    assert!(header.contains("# Database options: nucleotide db, k = 35, l = 31"));
+    assert!(header.contains("# Min clear hash value = "));
+}
+
+#[test]
+fn inspect_honors_wrapper_defaults_and_explicit_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    // An unrelated local directory must not shadow the default search path.
+    fs::create_dir(dir.path().join("reference")).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"));
+    cmd.current_dir(dir.path())
+        .env("KRAKEN2_DEFAULT_DB", "reference")
+        .env("KRAKEN2_DB_PATH", reference_dir().parent().unwrap())
+        .env("KRAKEN2_NUM_THREADS", "1")
+        .args(["inspect", "--skip-counts"]);
+    let expected = cmd.output().unwrap();
+    assert!(expected.status.success(), "{:?}", expected.stderr);
+    assert!(expected.stdout.starts_with(b"# Database: "));
+    cmd.env("KRAKEN2_NUM_THREADS", usize::MAX.to_string());
+    assert!(!cmd.output().unwrap().status.success());
+    cmd.env_remove("KRAKEN2_DEFAULT_DB");
+    cmd.args(["--threads", "1"]);
+    assert!(!cmd.output().unwrap().status.success());
+    let explicit = cmd.arg("--db").arg(reference_dir()).output().unwrap();
+    assert!(explicit.status.success());
+    assert_eq!(explicit.stdout, expected.stdout);
+}
+
+#[test]
+fn cli_reports_the_rust_crate_version() {
+    for flag in ["--version", "-v", "-V"] {
+        let version = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(
+            version.status.success(),
+            "{}",
+            String::from_utf8_lossy(&version.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(version.stdout).unwrap().trim(),
+            concat!("kraken2 ", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
+#[test]
+fn standalone_accepts_grouped_switches_and_dash_prefixed_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("-reads.fa"), ">x\nACGT\n").unwrap();
+    let db = reference_dir();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_classify"));
+    cmd.current_dir(dir.path())
+        .arg("-H")
+        .arg(db.join("hash.k2d"))
+        .arg("-t")
+        .arg(db.join("taxo.k2d"))
+        .arg("-o")
+        .arg(db.join("opts.k2d"));
+    let missing = cmd.arg("-R").output().unwrap();
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    let classified = cmd
+        .args(["report", "-qM", "-p1", "--", "-reads.fa"])
+        .output()
+        .unwrap();
+    assert!(
+        classified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&classified.stderr)
+    );
+    assert_eq!(classified.stdout, b"U\tx\t0\t4\t0:Q\n");
+    let wrapped = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+        .current_dir(dir.path())
+        .args(["classify", "--db"])
+        .arg(db)
+        .args(["--quick", "--", "-reads.fa"])
+        .output()
+        .unwrap();
+    assert!(
+        wrapped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wrapped.stderr)
+    );
+    assert_eq!(wrapped.stdout, classified.stdout);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_stdout_failures_return_normal_errors() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    for (binary, args) in [
+        (env!("CARGO_BIN_EXE_mmtest"), ""),
+        (env!("CARGO_BIN_EXE_kraken2"), "mmtest"),
+        (env!("CARGO_BIN_EXE_estimate_capacity"), "-k 5 -l 3"),
+        (env!("CARGO_BIN_EXE_kraken2"), "estimate -k 5 -l 3"),
+    ] {
+        let mut child = Command::new(binary)
+            .args(args.split_whitespace())
+            .stdin(Stdio::piped())
+            .stdout(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if args.contains("-k") {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b">read\nACGTACGT\n")
+                .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{binary} {args}: {err}");
+        assert!(err.contains("os error 28"), "{binary} {args}: {err}");
+    }
+}
+
+#[test]
+fn estimate_cli_distinguishes_empty_stdin_and_attached_options() {
+    use std::process::Command;
+
+    let estimate = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_estimate_capacity"));
+        cmd.args(["-k5", "-l3", "-n1024"]);
+        cmd
+    };
+    let empty = estimate().output().unwrap();
+    assert!(empty.status.success());
+    assert!(empty.stdout.is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.fa");
+    fs::write(&input, ">read\nACGTACGT\n").unwrap();
+    let output = estimate()
+        .stdin(fs::File::open(&input).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"2\n");
+}
+
+#[test]
+fn classification_preserves_outputs_on_setup_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let reads = dir.path().join("reads.fa");
+    let existing = dir.path().join("old");
+    fs::write(&reads, b">r/1\nACGT\n>r/2\nTGCA\n").unwrap();
+    fs::write(&existing, b"previous\n").unwrap();
+    for (flag, path) in [
+        ("--classified-out", dir.path().join("missing-placeholder")),
+        (
+            "--unclassified-out",
+            dir.path().join("missing-dir/reads#.fq"),
+        ),
+        ("--report", existing.clone()),
+        ("--report", dir.path().join("missing-dir/report")),
+        ("--report", dir.path().to_owned()),
+        ("", existing.clone()),
+    ] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"));
+        cmd.args(["classify", "--db"])
+            .arg(reference_dir())
+            .arg("--interleaved")
+            .arg("--output")
+            .arg(&existing);
+        if flag.is_empty() {
+            cmd.arg(&reads).arg(path);
+        } else {
+            cmd.arg(flag).arg(path).arg(&reads);
+        }
+        let result = cmd.output().unwrap();
+        assert!(!result.status.success(), "{flag}");
+        assert_eq!(fs::read(&existing).unwrap(), b"previous\n", "{flag}");
+    }
+}
+
+#[test]
+fn database_and_read_files_are_protected_from_output_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path();
+    for file in ["hash.k2d", "opts.k2d", "taxo.k2d"] {
+        fs::copy(reference_dir().join(file), db.join(file)).unwrap();
+    }
+    let alias = db.join("alias");
+    fs::hard_link(db.join("opts.k2d"), &alias).unwrap();
+    let reads = db.join("reads");
+    fs::write(&reads, b">r\nACGT\n").unwrap();
+    for (command, flag, target) in [
+        ("classify", "--output", &alias),
+        ("classify", "--report", &alias),
+        ("classify", "--log", &reads),
+        ("inspect", "--log", &alias),
+        ("inspect", "--output", &alias),
+    ] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"));
+        cmd.arg(command).arg("--db").arg(db).arg(flag).arg(target);
+        if command == "classify" {
+            cmd.arg(&reads);
+        }
+        let result = cmd.output().unwrap();
+        assert!(!result.status.success(), "{command} {flag}");
+        assert_eq!(
+            fs::read(&alias).unwrap(),
+            fs::read(reference_dir().join("opts.k2d")).unwrap()
+        );
+        assert_eq!(fs::read(&reads).unwrap(), b">r\nACGT\n");
+    }
+}
+
+#[test]
+fn classification_protects_redirected_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    fs::write(&input, b">read\nACGT\n").unwrap();
+    for flag in ["--output", "--log"] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args(["classify", "--db"])
+            .arg(reference_dir())
+            .arg(flag)
+            .arg(&input)
+            .stdin(fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{flag}");
+        assert_eq!(fs::read(&input).unwrap(), b">read\nACGT\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn classification_rejects_dangling_log_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("data");
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink("data", &alias).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+        .args(["classify", "--db"])
+        .arg(reference_dir())
+        .arg("--output")
+        .arg(&output)
+        .arg("--log")
+        .arg(alias)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!output.exists());
+}
+
+#[test]
+fn classification_protects_redirected_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input");
+    let output = dir.path().join("output");
+    fs::write(&input, b">read\nACGT\n").unwrap();
+    for flag in ["--report", "--log"] {
+        fs::write(&output, b"previous\n").unwrap();
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args(["classify", "--db"])
+            .arg(reference_dir())
+            .arg(flag)
+            .arg(&output)
+            .arg(&input)
+            .stdout(fs::OpenOptions::new().append(true).open(&output).unwrap())
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{flag}");
+        assert_eq!(fs::read(&output).unwrap(), b"previous\n");
+    }
+}
+
+#[test]
+fn paired_classification_accepts_stdin_for_either_mate() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    fs::write(&first, b">x/1\nACGT\n").unwrap();
+    fs::write(&second, b">x/2\nTGCAA\n").unwrap();
+    let run = |left: &str, right: &str, stdin: &std::path::Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args(["classify", "--db"])
+            .arg(reference_dir())
+            .args(["--paired", "--check-pair-order", left, right])
+            .stdin(fs::File::open(stdin).unwrap())
+            .output()
+            .unwrap()
+    };
+    for result in [
+        run("-", second.to_str().unwrap(), &first),
+        run(first.to_str().unwrap(), "-", &second),
+    ] {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, b"U\tx\t0\t4|5\t|:|\n");
+    }
+    assert!(!run("-", "-", &first).status.success());
+}
+
+#[test]
+fn empty_input_preserves_dump_when_report_setup_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = reference_dir();
+    let dump = dir.path().join("dump");
+    fs::write(&dump, b"previous").unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_classify"))
+        .current_dir(dir.path())
+        .arg("-H")
+        .arg(db.join("hash.k2d"))
+        .arg("-t")
+        .arg(db.join("taxo.k2d"))
+        .arg("-o")
+        .arg(db.join("opts.k2d"))
+        .args(["-O", "calls", "-d", "dump", "-R", "missing/report"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(fs::read(dump).unwrap(), b"previous");
+    assert!(!dir.path().join("calls").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_build_propagates_stderr_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("nodes.dmp"), "1\t|\t1\t|\tno rank\t|\n").unwrap();
+    fs::write(
+        path.join("names.dmp"),
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n",
+    )
+    .unwrap();
+    fs::write(path.join("ids"), "r\t1\n").unwrap();
+    fs::write(path.join("reads"), ">r\nACGTACGT\n").unwrap();
+    let run = |stderr: std::process::Stdio| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_build_db"))
+            .current_dir(path)
+            .args([
+                "-H", "hash", "-t", "taxo", "-o", "opts", "-m", "ids", "-n", ".", "-k5", "-l3",
+                "-c100",
+            ])
+            .stdin(fs::File::open(path.join("reads")).unwrap())
+            .stderr(stderr)
+            .output()
+            .unwrap()
+    };
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    assert_eq!(run(full.into()).status.code(), Some(1));
+    assert!(!path.join("hash").exists());
+    assert!(run(std::process::Stdio::piped()).status.success());
+
+    let dest = path.join("redirect");
+    fs::write(&dest, b"prior").unwrap();
+    std::os::unix::fs::symlink("/dev/stdout", path.join("stream")).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_build_db"))
+        .current_dir(path)
+        .args([
+            "-H", "hash", "-t", "taxo", "-o", "stream", "-m", "ids", "-n", ".", "-k5", "-l3",
+            "-c100",
+        ])
+        .stdin(fs::File::open(path.join("reads")).unwrap())
+        .stdout(fs::OpenOptions::new().append(true).open(&dest).unwrap())
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let bytes = fs::read(dest).unwrap();
+    assert_eq!(
+        bytes.strip_prefix(b"prior"),
+        Some(fs::read(path.join("opts")).unwrap().as_slice())
+    );
+}
+
+#[test]
+fn classification_reports_incomplete_partition_before_opening_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let partial = dir.path().join("partial");
+    let complete = dir.path().join("complete");
+    fs::create_dir(&partial).unwrap();
+    fs::create_dir(&complete).unwrap();
+    for file in ["taxo.k2d", "opts.k2d", "hash.k2d"] {
+        fs::write(complete.join(file), b"").unwrap();
+        if file != "opts.k2d" {
+            fs::write(partial.join(file), b"").unwrap();
+        }
+    }
+    let output = dir.path().join("calls");
+    fs::write(&output, b"previous").unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+        .args(["classify", "--db"])
+        .arg(dir.path())
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("incomplete partition") && stderr.contains("opts.k2d"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(output).unwrap(), b"previous");
+}
+
+#[cfg(unix)]
+#[test]
+fn paired_fifos_open_before_the_first_read() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("first"), dir.path().join("second")];
+    assert!(Command::new("mkfifo")
+        .args(&paths)
+        .status()
+        .unwrap()
+        .success());
+    for (order, sequential, stdin_index) in [
+        ([0, 1], false, None),
+        ([1, 0], false, None),
+        ([0, 1], true, None),
+        ([1, 0], true, None),
+        ([0, 1], true, Some(0)),
+        ([1, 0], true, Some(1)),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kraken2"));
+        command
+            .args(["classify", "--db"])
+            .arg(reference_dir())
+            .arg("--paired");
+        for (i, path) in paths.iter().enumerate() {
+            if stdin_index == Some(i) {
+                let input = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(path)
+                    .unwrap();
+                command.arg("-").stdin(input);
+            } else {
+                command.arg(path);
+            }
+        }
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(command);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let open = |index: usize, child: &mut std::process::Child| {
+            let path = &paths[index];
+            loop {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(path)
+                {
+                    Ok(file) => {
+                        break file;
+                    }
+                    Err(error)
+                        if error.raw_os_error() == Some(libc::ENXIO)
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "could not open {} before writing either mate: {error}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        };
+        // A producer can send a whole mate before the other pipe has a
+        // compression signature. Exercise both orders with nonblocking writes.
+        let send = |i: usize, mut writer: fs::File, child: &mut std::process::Child| {
+            let data = format!(
+                "@pair/{}\n{}\n+\n{}\n",
+                i + 1,
+                "N".repeat(131072),
+                "I".repeat(131072)
+            );
+            let mut remaining = data.as_bytes();
+            while !remaining.is_empty() {
+                match writer.write(remaining) {
+                    Ok(0) => panic!("zero length write to FIFO"),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let mut diagnostic = String::new();
+                        std::io::Read::read_to_string(
+                            child.stderr.as_mut().unwrap(),
+                            &mut diagnostic,
+                        )
+                        .unwrap();
+                        panic!("could not write mate {i}, order {order:?}, sequential {sequential}, stdin {stdin_index:?}: {error}: {diagnostic}");
+                    }
+                }
+            }
+        };
+        let first = open(order[0], &mut child);
+        if sequential {
+            send(order[0], first, &mut child);
+            let second = open(order[1], &mut child);
+            send(order[1], second, &mut child);
+        } else {
+            let second = open(order[1], &mut child);
+            send(order[0], first, &mut child);
+            send(order[1], second, &mut child);
+        }
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out draining paired pipes");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.starts_with(b"U\tpair\t0\t131072|131072\t"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_stdout_destinations_preserve_append_redirects() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.fa");
+    fs::write(&input, ">read\nACGT\n").unwrap();
+    let dest = dir.path().join("output");
+    let alias = dir.path().join("stdout-link");
+    std::os::unix::fs::symlink("/dev/./stdout", &alias).unwrap();
+    let alias = alias.to_str().unwrap();
+    for (flags, expected) in [
+        (vec!["--output", "/dev/stdout"], "U\tread\t"),
+        (vec!["--output", alias], "U\tread\t"),
+        #[cfg(target_os = "linux")]
+        (vec!["--output", "/proc/thread-self/fd/1"], "U\tread\t"),
+        (
+            vec!["--output", "-", "--unclassified-out", "/dev/fd/1"],
+            ">read\n",
+        ),
+        (
+            vec!["--output", "-", "--report", "/dev/stdout"],
+            "100.00\t1\t1\tU",
+        ),
+    ] {
+        fs::write(&dest, "previous\n").unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .args(["classify", "--db"])
+            .arg(reference_dir())
+            .args(flags)
+            .arg(&input)
+            .stdout(fs::OpenOptions::new().append(true).open(&dest).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = fs::read_to_string(&dest).unwrap();
+        assert!(text.starts_with(&format!("previous\n{expected}")), "{text}");
+    }
+    let conflict = Command::new(env!("CARGO_BIN_EXE_kraken2"))
+        .args(["classify", "--db"])
+        .arg(reference_dir())
+        .args(["--report", alias])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(conflict.stdout.is_empty());
+}
+
+#[test]
+fn classification_discovers_partitions_only_in_selected_search_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let search = root.join("search");
+    fs::create_dir(&search).unwrap();
+    fs::create_dir(root.join("db")).unwrap();
+    for file in ["taxo.k2d", "hash.k2d", "opts.k2d"] {
+        fs::write(root.join("db").join(file), b"wrong database").unwrap();
+    }
+    fs::write(root.join("input.fa"), ">read\nACGT\n").unwrap();
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+            .current_dir(root)
+            .env("KRAKEN2_DB_PATH", &search)
+            .args(["classify", "--db", "db", "input.fa"])
+            .output()
+            .unwrap()
+    };
+    let missing = run();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("unable to find db"));
+    let part = search.join("db/part");
+    fs::create_dir_all(&part).unwrap();
+    for file in ["taxo.k2d", "hash.k2d", "opts.k2d"] {
+        fs::copy(reference_dir().join(file), part.join(file)).unwrap();
+    }
+    let result = run();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(result.stdout.starts_with(b"U\tread\t"));
+    let explicit = std::process::Command::new(env!("CARGO_BIN_EXE_kraken2"))
+        .current_dir(root)
+        .env("KRAKEN2_DB_PATH", &search)
+        .args(["classify", "--db", "./db/part", "input.fa"])
+        .output()
+        .unwrap();
+    assert!(!explicit.status.success());
+    assert!(explicit.stdout.is_empty());
 }

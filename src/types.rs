@@ -30,7 +30,7 @@ pub const TAXID_MAX: TaxId = u64::MAX;
 ///   offset 60: _padding2 (4 bytes)
 ///   total:  64 bytes
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct IndexOptions {
     pub k: usize,
     pub l: usize,
@@ -50,49 +50,77 @@ impl IndexOptions {
     /// padding) are set to 0, matching how the C++ build path initializes
     /// the struct before writing to disk.
     pub fn new() -> Self {
-        // Safety: zero-initialized is valid for this repr(C) struct
-        unsafe { std::mem::zeroed() }
+        Self::default()
     }
 
-    /// Read IndexOptions from a binary file (pure Rust, no FFI).
-    ///
-    /// Matches C++ `classify.cc` (`IndexOptions idx_opts = {0};` followed by
-    /// `read(..., opts_filesize)`): the struct is zero-initialized and filled
-    /// with however many bytes the file holds. Databases built by older Kraken 2
-    /// versions have shorter opts.k2d files (e.g. 56 bytes, lacking
-    /// `db_version`/`db_type`); the missing trailing fields stay zero. Bytes
-    /// beyond `size_of::<Self>()` are ignored (C++ would overrun the struct).
+    /// The reference format uses little-endian 64-bit sizes regardless of
+    /// the Rust host. Legacy files can omit trailing version fields.
     pub fn read_from_file(filename: &str) -> std::io::Result<Self> {
-        let data = std::fs::read(filename)?;
-        let mut opts = Self::new();
-        let size = std::mem::size_of::<Self>();
-        let n = data.len().min(size);
-        let buf =
-            unsafe { std::slice::from_raw_parts_mut(&mut opts as *mut Self as *mut u8, size) };
-        buf[..n].copy_from_slice(&data[..n]);
-        // `dna_db` is a Rust `bool`: any byte other than 0/1 would be UB.
-        // C++ treats any nonzero byte as true, so normalize.
-        if n > 32 {
-            buf[32] = (data[32] != 0) as u8;
+        use std::io::{self, Read};
+        let mut file = crate::mmap_file::open_shared(filename)?;
+        let mut bytes = [0u8; 64];
+        file.read_exact(&mut bytes[..33])?;
+        let mut tail = &mut bytes[33..];
+        let length = 33 + io::copy(&mut file.take(31), &mut tail)?;
+        // Legacy records may omit whole trailing fields. A truncated
+        // threshold or version must not be interpreted as a smaller value.
+        if matches!(length, 41..=47 | 49..=51 | 53..=55 | 57..=59) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "partial index options field",
+            ));
         }
-        Ok(opts)
+        if bytes[32] > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid DNA database flag",
+            ));
+        }
+        let word = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let int = |i| i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let size = |i| {
+            usize::try_from(word(i)).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "index size exceeds host range")
+            })
+        };
+        Ok(Self {
+            k: size(0)?,
+            l: size(8)?,
+            spaced_seed_mask: word(16),
+            toggle_mask: word(24),
+            dna_db: bytes[32] != 0,
+            minimum_acceptable_hash_value: word(40),
+            revcom_version: int(48),
+            db_version: int(52),
+            db_type: int(56),
+            _padding: bytes[33..40].try_into().unwrap(),
+            _padding2: bytes[60..64].try_into().unwrap(),
+        })
     }
 
-    /// Write IndexOptions to a binary file (pure Rust, no FFI).
     pub fn write_to_file(&self, filename: &str) -> std::io::Result<()> {
-        use std::fs::File;
-        use std::io::Write;
-        let mut file = File::create(filename)?;
-        let size = std::mem::size_of::<Self>();
-        let buf = unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, size) };
-        file.write_all(buf)
-    }
-}
-
-impl Default for IndexOptions {
-    /// Same as [`IndexOptions::new`] — zero-initialized.
-    fn default() -> Self {
-        Self::new()
+        let mut bytes = [0u8; 64];
+        for (offset, value) in [
+            (0, self.k as u64),
+            (8, self.l as u64),
+            (16, self.spaced_seed_mask),
+            (24, self.toggle_mask),
+            (40, self.minimum_acceptable_hash_value),
+        ] {
+            bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[32] = u8::from(self.dna_db);
+        // Keep reserved bytes on a round trip. New options initialize them to zero.
+        bytes[33..40].copy_from_slice(&self._padding);
+        bytes[60..64].copy_from_slice(&self._padding2);
+        for (offset, value) in [
+            (48, self.revcom_version),
+            (52, self.db_version),
+            (56, self.db_type),
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        std::io::Write::write_all(&mut crate::utilities::create_output(filename)?, &bytes)
     }
 }
 
@@ -133,17 +161,29 @@ impl CompactHashCell {
     }
 
     /// Pack a compacted key and value into the 32-bit cell. The key goes in
-    /// the high bits, the value in the low `value_bits` bits. `_key_bits` is
-    /// unused (kept for parity with the C++ signature).
+    /// the high bits, the value in the low `value_bits` bits.
+    ///
+    /// Invalid widths and oversized values return an error without changing the cell.
     #[inline]
     pub fn populate(
         &mut self,
         compacted_key: HKey,
         val: HValue,
-        _key_bits: usize,
+        key_bits: usize,
         value_bits: usize,
-    ) {
+    ) -> std::io::Result<()> {
+        if !(1..32).contains(&value_bits)
+            || key_bits != 32 - value_bits
+            || compacted_key >= 1u64 << key_bits
+            || val >= 1u32 << value_bits
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid compact hash cell layout, key or value",
+            ));
+        }
         self.data = ((compacted_key as u32) << value_bits) | val;
+        Ok(())
     }
 }
 
@@ -221,6 +261,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_cell_fields_leave_the_previous_key_and_value_intact() {
+        let mut cell = CompactHashCell::default();
+        cell.populate(2, 15, 28, 4).unwrap();
+        assert!(cell.populate(1 << 28, 0, 28, 4).is_err());
+        for (key_bits, value_bits, value) in [
+            (28, 4, 16),
+            (27, 4, 1),
+            (32, 0, 0),
+            (0, 32, 1),
+            (1, usize::MAX, 1),
+        ] {
+            assert!(cell.populate(0, value, key_bits, value_bits).is_err());
+            assert_eq!(cell.hashed_key(4), 2);
+            assert_eq!(cell.value(4), 15);
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
     fn test_index_options_size() {
         assert_eq!(std::mem::size_of::<IndexOptions>(), 64);
     }
@@ -276,6 +335,30 @@ mod tests {
         assert_eq!(loaded.revcom_version, 1);
         assert_eq!(loaded.db_version, 7);
         assert_eq!(loaded.db_type, 0); // beyond file end: zero, as in C++
+    }
+
+    #[test]
+    fn options_reject_partial_fields_and_invalid_database_flags() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let mut bytes = [0u8; 64];
+        for len in [33, 40, 48, 52, 56, 60, 64] {
+            std::fs::write(path, &bytes[..len]).unwrap();
+            IndexOptions::read_from_file(path).unwrap();
+        }
+        for len in [32, 41, 47, 49, 51, 53, 55, 57, 59] {
+            std::fs::write(path, &bytes[..len]).unwrap();
+            assert_eq!(
+                IndexOptions::read_from_file(path).unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        bytes[32] = 2;
+        std::fs::write(path, bytes).unwrap();
+        assert_eq!(
+            IndexOptions::read_from_file(path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

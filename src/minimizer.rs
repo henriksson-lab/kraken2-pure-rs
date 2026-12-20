@@ -1,23 +1,36 @@
 use crate::types::*;
 
+/// Require a nonempty window and reserve one bit above the packed l-mer.
+pub(crate) fn validate_lengths(k: usize, l: usize, dna: bool) -> std::io::Result<()> {
+    let bits = if dna {
+        BITS_PER_CHAR_DNA
+    } else {
+        BITS_PER_CHAR_PRO
+    };
+    let max_l = 63 / bits;
+    if l == 0 || l > max_l || k < l || k > isize::MAX as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "invalid k={k}, l={l}: require 1 <= l <= {max_l} and l <= k <= {}",
+                isize::MAX
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 struct MinimizerData {
     candidate: u64,
     pos: isize,
 }
 
-/// Sliding-window deque for minimizer candidates.
-///
-/// The window can hold at most `k - l + 1` entries; for any realistic
-/// `(k, l)` pair this is well below 64. We use a fixed-size inline buffer
-/// with a power-of-two capacity so the wrap-around indexing compiles to a
-/// bitwise AND. Replaces `std::collections::VecDeque` from earlier revisions
-/// to remove a level of indirection and a bounds-check from the inner loop.
-const Q_CAP: usize = 64;
-const Q_MASK: usize = Q_CAP - 1;
+/// Sliding-window deque whose capacity doubles when a larger k-mer needs it.
+const INITIAL_QUEUE_CAPACITY: usize = 64;
 
 struct MinQueue {
-    data: [MinimizerData; Q_CAP],
+    data: Vec<MinimizerData>,
     head: usize,
     len: usize,
 }
@@ -28,10 +41,13 @@ impl MinQueue {
     #[inline]
     fn new() -> Self {
         Self {
-            data: [MinimizerData {
-                candidate: 0,
-                pos: 0,
-            }; Q_CAP],
+            data: vec![
+                MinimizerData {
+                    candidate: 0,
+                    pos: 0,
+                };
+                INITIAL_QUEUE_CAPACITY
+            ],
             head: 0,
             len: 0,
         }
@@ -55,7 +71,7 @@ impl MinQueue {
     #[inline]
     fn front(&self) -> &MinimizerData {
         debug_assert!(self.len > 0);
-        unsafe { self.data.get_unchecked(self.head & Q_MASK) }
+        &self.data[self.head]
     }
 
     /// Borrow the most recently pushed element. Caller must ensure the
@@ -63,18 +79,25 @@ impl MinQueue {
     #[inline]
     fn back(&self) -> &MinimizerData {
         debug_assert!(self.len > 0);
-        unsafe { self.data.get_unchecked((self.head + self.len - 1) & Q_MASK) }
+        &self.data[(self.head + self.len - 1) & (self.data.len() - 1)]
     }
 
-    /// Push onto the tail. Caller must ensure `len < Q_CAP`; this holds
-    /// because the deque can never grow beyond `k - l + 1` entries.
+    /// Push onto the tail, growing without changing queue order when needed.
     #[inline]
     fn push_back(&mut self, x: MinimizerData) {
-        debug_assert!(self.len < Q_CAP);
-        let idx = (self.head + self.len) & Q_MASK;
-        unsafe {
-            *self.data.get_unchecked_mut(idx) = x;
+        if self.len == self.data.len() {
+            self.data.rotate_left(self.head);
+            self.data.resize(
+                self.len * 2,
+                MinimizerData {
+                    candidate: 0,
+                    pos: 0,
+                },
+            );
+            self.head = 0;
         }
+        let idx = (self.head + self.len) & (self.data.len() - 1);
+        self.data[idx] = x;
         self.len += 1;
     }
 
@@ -91,7 +114,7 @@ impl MinQueue {
     #[inline]
     fn pop_front(&mut self) {
         debug_assert!(self.len > 0);
-        self.head = (self.head + 1) & Q_MASK;
+        self.head = (self.head + 1) & (self.data.len() - 1);
         self.len -= 1;
     }
 }
@@ -146,6 +169,20 @@ impl MinimizerScanner {
         toggle_mask: u64,
         revcom_version: i32,
     ) -> Self {
+        Self::try_new(k, l, spaced_seed_mask, dna, toggle_mask, revcom_version)
+            .expect("invalid minimizer scanner lengths")
+    }
+
+    /// Check window and packing limits before constructing the scanner.
+    pub fn try_new(
+        k: isize,
+        l: isize,
+        spaced_seed_mask: u64,
+        dna: bool,
+        toggle_mask: u64,
+        revcom_version: i32,
+    ) -> std::io::Result<Self> {
+        validate_lengths(k as usize, l as usize, dna)?;
         let bits_per_char = if dna {
             BITS_PER_CHAR_DNA
         } else {
@@ -192,7 +229,7 @@ impl MinimizerScanner {
             Self::set_lookup(&mut lookup_table, b'Y', 0x0f);
         }
 
-        MinimizerScanner {
+        Ok(MinimizerScanner {
             seq: Vec::new(),
             k,
             l,
@@ -211,7 +248,16 @@ impl MinimizerScanner {
             last_ambig: 0,
             lookup_table,
             revcom_version,
-        }
+        })
+    }
+
+    pub(crate) fn matches_index(&self, index: &IndexOptions) -> bool {
+        self.k as usize == index.k
+            && self.l as usize == index.l
+            && self.dna == index.dna_db
+            && self.spaced_seed_mask == index.spaced_seed_mask
+            && self.toggle_mask == (index.toggle_mask & self.lmer_mask)
+            && self.revcom_version == index.revcom_version
     }
 
     /// Register both the upper- and lower-case form of `ch` in the lookup
@@ -227,18 +273,15 @@ impl MinimizerScanner {
     /// a single l-mer. Clears the sliding-window queue and ambiguous-base
     /// tracking.
     pub fn load_sequence(&mut self, seq: &str, start: usize, finish: usize) {
-        let bytes = seq.as_bytes();
+        // A builder subblock can be much smaller than the full sequence.
+        // Keep absolute positions but only copy the bytes we will visit.
+        self.finish = finish.min(seq.len());
+        self.start = start.min(self.finish);
         self.seq.clear();
-        self.seq.extend_from_slice(bytes);
-        self.start = start;
-        let mut finish = finish;
-        if finish > self.seq.len() {
-            finish = self.seq.len();
-        }
-        self.finish = finish;
+        self.seq
+            .extend_from_slice(&seq.as_bytes()[self.start..self.finish]);
         self.str_pos = self.start;
-
-        if (self.finish as isize - self.start as isize) + 1 < self.l {
+        if self.seq.len() < self.l as usize {
             self.str_pos = self.finish;
         }
 
@@ -284,12 +327,8 @@ impl MinimizerScanner {
                 self.lmer <<= BITS;
                 self.last_ambig <<= BITS;
 
-                // Safety: str_pos < finish <= seq.len(), and lookup_table has 256 entries covering all u8
-                let lookup_code = unsafe {
-                    *self
-                        .lookup_table
-                        .get_unchecked(*self.seq.get_unchecked(self.str_pos) as usize)
-                };
+                let base = self.seq[self.str_pos - self.start];
+                let lookup_code = self.lookup_table[base as usize];
                 self.str_pos += 1;
 
                 if lookup_code == 0xFF {
@@ -356,7 +395,7 @@ impl MinimizerScanner {
             }
             self.queue_pos += 1;
 
-            if self.str_pos >= self.k as usize {
+            if self.str_pos - self.start >= self.k as usize {
                 break;
             }
         }
@@ -369,7 +408,10 @@ impl MinimizerScanner {
     /// Check if the current minimizer position is ambiguous.
     #[inline]
     pub fn is_ambiguous(&self) -> bool {
-        self.queue_pos < self.k - self.l || self.last_ambig != 0
+        // queue_pos counts clean l-mers since the last ambiguous base.
+        // A complete k-mer needs k - l + 1 of them. The k == l path
+        // bypasses the queue and relies on last_ambig alone.
+        (self.k != self.l && self.queue_pos <= self.k - self.l) || self.last_ambig != 0
     }
 
     /// Reverse complement of a k-mer (DNA only).
@@ -406,6 +448,19 @@ impl MinimizerScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_scanner_dimensions() {
+        for (k, l, dna) in [
+            (-1, 3, true),
+            (0, 0, true),
+            (3, 4, true),
+            (32, 32, true),
+            (16, 16, false),
+        ] {
+            assert!(MinimizerScanner::try_new(k, l, 0, dna, 0, 1).is_err());
+        }
+    }
 
     fn collect_minimizers(seq: &str, k: isize, l: isize) -> (Vec<u64>, Vec<bool>) {
         let mut scanner = MinimizerScanner::new(
@@ -486,6 +541,33 @@ mod tests {
         assert!(!mins.is_empty());
         // Should have (len - k + 1) minimizers
         assert_eq!(mins.len(), seq.len() - 10 + 1);
+    }
+
+    #[test]
+    fn subrange_matches_fresh_scan() {
+        let seq = "ACGTTGCATCGAATCG";
+        let mut scanner =
+            MinimizerScanner::new(6, 3, 0, true, DEFAULT_TOGGLE_MASK, CURRENT_REVCOM_VERSION);
+        scanner.load_sequence(seq, 5, seq.len());
+        let mins: Vec<_> = std::iter::from_fn(|| scanner.next_minimizer()).collect();
+        assert_eq!(mins, collect_minimizers(&seq[5..], 6, 3).0);
+    }
+
+    #[test]
+    fn ambiguous_until_whole_kmer_is_clean() {
+        for seq in ["ACGTNACGTACGT", "NNACNNACGTN", "ACGTACGTACGT"] {
+            for k in 1..=8 {
+                let windows = seq
+                    .as_bytes()
+                    .windows(k)
+                    .map(|w| w.contains(&b'N'))
+                    .collect::<Vec<_>>();
+                for l in 1..=k {
+                    let (_, flags) = collect_minimizers(seq, k as isize, l as isize);
+                    assert_eq!(flags, windows, "{seq}, k={k} l={l}");
+                }
+            }
+        }
     }
 
     #[test]

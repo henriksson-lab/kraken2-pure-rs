@@ -260,7 +260,7 @@ fn calculate_raw_estimate(registers: &[u8]) -> f64 {
     for &r in registers {
         inverse_sum += 1.0 / (1u64 << r) as f64;
     }
-    alpha(m as u32) * (m * m) as f64 / inverse_sum
+    alpha(m as u32) * (m as f64 * m as f64) / inverse_sum
 }
 
 /// Count how many registers are still zero (used to trigger linear-counting
@@ -317,7 +317,9 @@ fn sparse_register_histogram(
     let mut m = 1usize << p_prime;
     for &encoded_hash_value in sparse_list {
         let rank_val = get_encoded_rank(encoded_hash_value, p_prime, p) as usize;
-        c[rank_val] += 1;
+        // Decoding uses the dense precision p. The sparse histogram has
+        // fewer rank bins, with q+1 collecting all saturated ranks.
+        c[rank_val.min(q + 1)] += 1;
         m -= 1;
     }
     c[0] = m as i32;
@@ -440,6 +442,36 @@ const P_PRIME: u8 = 25;
 const M_PRIME: u32 = 1 << P_PRIME;
 
 impl HyperLogLogPlusMinus {
+    pub(crate) fn precision(&self) -> u8 {
+        self.p
+    }
+
+    fn bounded_estimate(&self, estimate: f64) -> u64 {
+        let rounded = estimate.round() as u64;
+        if self.use_n_observed {
+            rounded.min(self.n_observed)
+        } else {
+            rounded
+        }
+    }
+
+    /// RC2 dumpHLL uses 64-bit lengths and sorted 32-bit sparse entries.
+    pub(crate) fn write_dump(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        out.write_all(&[self.p])?;
+        for value in [self.m as u64, self.n_observed, self.registers.len() as u64] {
+            out.write_all(&value.to_le_bytes())?;
+        }
+        out.write_all(&self.registers)?;
+        out.write_all(&[self.sparse as u8])?;
+        if self.sparse {
+            out.write_all(&(self.sparse_list.len() as u64).to_le_bytes())?;
+            for item in &self.sparse_list {
+                out.write_all(&item.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Construct a sketch with the given precision (number of register bits;
     /// register count `m = 2^precision`). Sparse mode is enabled by default,
     /// matching the C++ constructor default.
@@ -526,7 +558,7 @@ impl HyperLogLogPlusMinus {
     /// mode). Triggers a transition to dense mode when the sparse list
     /// would exceed `m/4` entries.
     pub fn insert(&mut self, item: u64) {
-        self.n_observed += 1;
+        self.n_observed = self.n_observed.saturating_add(1);
         let hash_value = murmurhash3_finalizer(item);
 
         if self.sparse && self.sparse_list.len() + 1 > self.m / 4 {
@@ -593,9 +625,12 @@ impl HyperLogLogPlusMinus {
             return;
         }
 
-        self.n_observed += other.n_observed;
+        self.n_observed = self.n_observed.saturating_add(other.n_observed);
         if self.sparse && other.sparse {
             self.sparse_list.extend(other.sparse_list.iter());
+            if self.sparse_list.len() > self.m / 4 {
+                self.switch_to_normal();
+            }
         } else if other.sparse {
             self.add_to_registers_from_sparse(&other.sparse_list);
         } else if self.sparse {
@@ -628,9 +663,12 @@ impl HyperLogLogPlusMinus {
             return;
         }
 
-        self.n_observed += other.n_observed;
+        self.n_observed = self.n_observed.saturating_add(other.n_observed);
         if self.sparse && other.sparse {
             self.sparse_list.extend(other.sparse_list);
+            if self.sparse_list.len() > self.m / 4 {
+                self.switch_to_normal();
+            }
         } else if other.sparse {
             self.add_to_registers_from_sparse(&other.sparse_list);
         } else if self.sparse {
@@ -656,8 +694,10 @@ impl HyperLogLogPlusMinus {
         let mut registers;
         let registers_ref = if self.sparse {
             if use_sparse_precision {
-                return linear_counting(M_PRIME, M_PRIME - self.sparse_list.len() as u32).round()
-                    as u64;
+                return self.bounded_estimate(linear_counting(
+                    M_PRIME,
+                    M_PRIME - self.sparse_list.len() as u32,
+                ));
             }
 
             registers = vec![0u8; self.m];
@@ -681,11 +721,7 @@ impl HyperLogLogPlusMinus {
             }
         }
 
-        if self.use_n_observed && (self.n_observed as f64) < est {
-            self.n_observed
-        } else {
-            est.round() as u64
-        }
+        self.bounded_estimate(est)
     }
 
     /// HLL++ estimator of Heule et al. (2013). Uses empirical bias correction
@@ -698,15 +734,17 @@ impl HyperLogLogPlusMinus {
             return self.ertl_cardinality();
         }
         if self.sparse {
-            return linear_counting(M_PRIME, M_PRIME - self.sparse_list.len() as u32).round()
-                as u64;
+            return self.bounded_estimate(linear_counting(
+                M_PRIME,
+                M_PRIME - self.sparse_list.len() as u32,
+            ));
         }
 
         let v = count_zeros(&self.registers);
         if v != 0 {
             let lc_estimate = linear_counting(self.m as u32, v).round() as u64;
             if lc_estimate <= THRESHOLD[(self.p - 4) as usize] as u64 {
-                return lc_estimate;
+                return self.bounded_estimate(lc_estimate as f64);
             }
         }
 
@@ -717,11 +755,7 @@ impl HyperLogLogPlusMinus {
             est -= bias;
         }
 
-        if self.use_n_observed && (self.n_observed as f64) < est {
-            self.n_observed
-        } else {
-            est.round() as u64
-        }
+        self.bounded_estimate(est)
     }
 
     /// Ertl cardinality estimator (default).
@@ -748,11 +782,7 @@ impl HyperLogLogPlusMinus {
         let m_sq_alpha_inf = (m as f64 / (2.0 * 2.0f64.ln())) * m as f64;
         let est = m_sq_alpha_inf / est_denominator;
 
-        if self.use_n_observed && (self.n_observed as f64) < est {
-            self.n_observed
-        } else {
-            est.round() as u64
-        }
+        self.bounded_estimate(est)
     }
 
     /// Default cardinality estimate.
@@ -767,7 +797,7 @@ impl HyperLogLogPlusMinus {
 
     /// Total number of items observed via `insert` (the multiset size, as
     /// opposed to the distinct-count estimate). Used as an upper bound on
-    /// the cardinality when `use_n_observed` is set.
+    /// the cardinality when `use_n_observed` is set. Saturates at `u64::MAX`.
     pub fn n_observed(&self) -> u64 {
         self.n_observed
     }
@@ -808,6 +838,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_merges_keep_the_observation_bound() {
+        let mut sketch = HyperLogLogPlusMinus::new(8);
+        sketch.insert(10);
+        for _ in 0..63 {
+            sketch.merge(&sketch.clone());
+        }
+        let mut owned = sketch.clone();
+        owned.merge_owned(sketch.clone());
+        sketch.merge(&sketch.clone());
+        for mut counter in [owned, sketch] {
+            counter.insert(11);
+            assert_eq!(counter.n_observed(), u64::MAX);
+            assert_eq!(counter.size(), 2);
+        }
+    }
+
+    #[test]
+    fn saturated_sparse_rank_fits_histogram() {
+        for p in 4..=18 {
+            let mut sketch = HyperLogLogPlusMinus::new(p);
+            // The finalizer adds one before mixing, so this hashes to zero.
+            sketch.insert(u64::MAX);
+            assert_eq!(sketch.cardinality(), 1);
+            sketch.switch_to_normal();
+            assert_eq!(sketch.cardinality(), 1);
+        }
+    }
+
+    #[test]
+    fn high_precision_estimates_respect_observation_limit() {
+        let mut sketch = HyperLogLogPlusMinus::new(18);
+        for i in 0..10_000 {
+            sketch.insert(i);
+        }
+        assert!(sketch.sparse);
+        assert!(sketch.flajolet_cardinality(true) <= sketch.n_observed());
+        assert!(sketch.heule_cardinality(true) <= sketch.n_observed());
+        sketch.switch_to_normal();
+        assert!(sketch.heule_cardinality(true) <= sketch.n_observed());
+        assert!(calculate_raw_estimate(&sketch.registers) > 0.0);
+    }
+
+    #[test]
     fn test_hll_basic() {
         let mut hll = HyperLogLogPlusMinus::new(12);
         // Insert some values
@@ -842,6 +915,28 @@ mod tests {
             "Merged HLL estimate {} not close to 1000",
             est
         );
+    }
+
+    #[test]
+    fn test_sparse_merges_convert_at_insert_threshold() {
+        let mut left = HyperLogLogPlusMinus::new(12);
+        let mut right = HyperLogLogPlusMinus::new(12);
+        let mut sequential = HyperLogLogPlusMinus::new(12);
+        for value in 0..1200 {
+            sequential.insert(value);
+            if value < 600 {
+                left.insert(value);
+            } else {
+                right.insert(value);
+            }
+        }
+        assert!(left.sparse && right.sparse);
+        let mut borrowed = left.clone();
+        borrowed.merge(&right);
+        left.merge_owned(right);
+        assert!(!borrowed.sparse && !left.sparse);
+        assert_eq!(borrowed.registers, sequential.registers);
+        assert_eq!(left.registers, sequential.registers);
     }
 
     #[test]

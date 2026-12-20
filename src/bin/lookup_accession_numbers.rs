@@ -6,14 +6,10 @@
 //! produced in the current directory for any unresolved accessions, matching
 //! the original C++ `lookup_accession_numbers` executable.
 
-use std::process;
-
-/// Run the `lookup_accession_numbers` command. Prints an error message and
-/// exits with a non-zero status if the underlying driver fails.
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if let Err(e) = kraken2_pure_rs::lookup::lookup_accession_numbers_main(&args) {
-        eprintln!("{e}");
-        process::exit(1);
-    }
+fn main() -> std::process::ExitCode {
+    kraken2_pure_rs::cli::run_standalone(
+        kraken2_pure_rs::lookup::lookup_accession_numbers_main,
+        1,
+        64,
+    )
 }

@@ -1,14 +1,6 @@
 //! CLI shim for `k2mask`. Forwards argv to
 //! [`kraken2_pure_rs::dust::k2mask_main`] and exits non-zero on error.
 
-use std::process;
-
-/// Forward argv to the library entry point and translate any error into a
-/// non-zero exit code (matching the original C++ binary's behaviour).
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if let Err(e) = kraken2_pure_rs::dust::k2mask_main(&args) {
-        eprintln!("{e}");
-        process::exit(1);
-    }
+fn main() -> std::process::ExitCode {
+    kraken2_pure_rs::cli::run_standalone(kraken2_pure_rs::dust::k2mask_main, 1, 1)
 }

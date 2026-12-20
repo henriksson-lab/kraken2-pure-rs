@@ -1,6 +1,6 @@
 [package]
 name = "kraken2-pure-rs"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Taxonomic sequence classification system — Rust port of Kraken 2"
 license = "MIT"
@@ -13,10 +13,14 @@ include = [
     "/Cargo.toml",
     "/LICENSE",
     "/README.md",
+    "/UPSTREAM_UPDATE_LEDGER.md",
+    "/UPSTREAM_UPDATE_PLAN.md",
     "/build.rs",
     "/data/hyperloglogplus-bias.h",
     "/src/**",
     "/tests/integration_test.rs",
+    "/tests/dump_table_output.rs",
+    "/tests/reference/*.k2d",
 ]
 
 [lib]
@@ -31,6 +35,7 @@ path = "src/bin/kraken2.rs"
 clap = { version = "4", features = ["derive"] }
 rayon = "1"
 memmap2 = "0.9"
+memchr = "2"
 parking_lot = "0.12"
 flate2 = "1"
 crossbeam = "0.8"
@@ -40,9 +45,13 @@ noodles = { version = "0.109", features = ["fasta", "fastq"] }
 libc = "0.2"
 ahash = "0.8"
 tar = "0.4"
-
-[dev-dependencies]
 tempfile = "3"
+regex = "1"
+md5 = "0.8"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [profile.release]
 lto = true
