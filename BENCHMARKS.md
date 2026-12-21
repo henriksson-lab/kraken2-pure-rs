@@ -2,7 +2,7 @@
 
 ## Kraken 2.18.0-RC2 and Rust 0.3.0
 
-Measured on 2026-12-21 using the standalone `classify` binaries from [upstream RC2](https://github.com/DerrickWood/kraken2/commit/8d0e7ad9429c08cb60840fc63b8f0c5c901af449) and this release with its updated lockfile. Each run processed five million read pairs against the same small reference database. Each entry is the median of three trials. Speedup is C++ median wall time divided by Rust median wall time.
+Measured on 2026-12-21 using the standalone `classify` binaries from [upstream RC2](https://github.com/DerrickWood/kraken2/commit/8d0e7ad9429c08cb60840fc63b8f0c5c901af449) and Rust commit [b3ee4e5](https://github.com/henriksson-lab/kraken2-pure-rs/commit/b3ee4e53984b6e4b7b115c13cee22461f9a0981b), before the ambiguity compatibility change. Each run processed five million read pairs against the same small reference database. Each entry is the median of three trials. Speedup is C++ median wall time divided by Rust median wall time.
 
 | Threads | C++ wall time | Rust wall time | Speedup | C++ peak RSS | Rust peak RSS |
 |---:|---:|---:|---:|---:|---:|
@@ -33,14 +33,14 @@ As a separate check, three interleaved four-thread trials on 600,000 pairs gave 
 
 ## Output comparison
 
-Separate four-thread runs wrote the complete per-read output to disk. All 5,000,000 rows matched in order for classification status, read ID, taxon ID and mate lengths. Both programs classified 444 pairs. The small reference database and low hit rate limit how well these timings generalize to larger databases.
+Separate four-thread runs wrote the complete per-read output to disk. After Rust adopted RC2’s ambiguity handling, all 5,000,000 rows matched byte for byte, including hit lists. Both programs classified 444 pairs. The small reference database and low hit rate limit how well these timings generalize to larger databases.
 
-Of the five million rows, 4,993,463 were byte-identical. The remaining 6,537 differed only in the hit list. In 6,027 pairs the first mate differed. In 510 pairs both mates differed. Every affected mate contained exactly one `N` at the second base. For 35-base windows, the first two windows contain that base. Rust reports `A:2 0:115` and RC2 reports `A:1 0:116`. This is the [documented ambiguity correction](UPSTREAM_UPDATE_LEDGER.md). The comparison used the original output from both programs.
+The timed Rust revision (`b3ee4e5`) agreed on every taxon assignment but differed in 6,537 hit lists. Every affected mate had a single `N` at the second base. That revision reported `A:2 0:115`. Rust and RC2 now both report `A:1 0:116`. The [update ledger](UPSTREAM_UPDATE_LEDGER.md#rc2-ambiguity-compatibility) describes the previous rule.
 
 | Four-thread output | SHA-256 |
 |---|---|
-| C++ RC2 | `226edc173dfa4d048b3992c7fe2344064d65765e01279d4175e1c2f43fc62f9b` |
-| Rust 0.3.0 | `1801c6dc6a4702474ed047e725253812bc0f71b2c2c453248a0790a18bba327b` |
+| C++ RC2 and Rust after the compatibility change | `226edc173dfa4d048b3992c7fe2344064d65765e01279d4175e1c2f43fc62f9b` |
+| Rust at `b3ee4e5` | `1801c6dc6a4702474ed047e725253812bc0f71b2c2c453248a0790a18bba327b` |
 
 ## Method
 
@@ -50,7 +50,7 @@ The shared Linux host had an Intel Xeon Gold 6138 with 20 physical cores and 40 
 
 The C++ build used GCC 11.4.0 with the upstream Makefile defaults, including `-O3` and OpenMP. Rust used rustc 1.98.1 and the locked release profile with LTO and one codegen unit. Both builds used generic x86-64 code generation.
 
-To repeat the timing on Linux, supply the two local FASTQ paths and adjust the affinity mask for the host. Start from a clean checkout with the pinned submodule initialized.
+To repeat the timing on Linux, supply the two local FASTQ paths and adjust the affinity mask for the host. Use a clean checkout of `b3ee4e5` to reproduce the timed revision.
 
 ```bash
 git submodule update --init kraken2

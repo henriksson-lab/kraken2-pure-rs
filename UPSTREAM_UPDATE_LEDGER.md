@@ -192,7 +192,7 @@ The list records the review in ancestry order, including upstream-only changes a
 
 ## Fourth and fifth reviews
 
-- The scanner now marks every window containing an ambiguous base. On NC_007375.1 the N at position 1325 (zero-based) affects 35 windows. RC2 marks only 34. The original fixture remains unchanged and the test corrects this one run.
+- These reviews introduced a full-window ambiguity rule. The later RC2 compatibility change below supersedes it.
 - Subrange scans use the intended sequence offsets. Builders preserve UTF-8 headers and secondary identifiers. Reports retain 64-bit taxon IDs.
 - The CLI and fallible library calls report invalid scanner lengths, incompatible taxonomy references and malformed BLAST blocks. Nucleotide FASTA headers exclude the C string terminator.
 - Unix mappings use shared or exclusive advisory locks. External writers must respect those locks. Rebuilds and downloads restore previous files after ordinary publication failures. A crash during a series of renames can still interrupt publication.
@@ -333,7 +333,13 @@ The list records the review in ancestry order, including upstream-only changes a
 
 - The updated lockfile keeps `ureq` at 3.3.0. The unused `noodles` dependency was removed.
 - The classifier reuses input and result buffers, groups short reads for worker reuse and avoids division on each linear probe. A streaming path handles five-candidate DNA windows. Tests compare it against the general scanner, including ambiguous bases, seed masks, short sequences and legacy indexes.
-- All existing input checks remain enabled. The [paired-read benchmark](BENCHMARKS.md) records the validation experiment, all timed runs, and the difference between RC2 and Rust hit lists. The optimized Rust output was byte-identical to the previous Rust output for all five million pairs.
+- All existing input checks remain enabled. The [paired-read benchmark](BENCHMARKS.md) records the validation experiment and all timed runs. The optimization preserved the previous Rust output for all five million pairs.
+
+## RC2 ambiguity compatibility
+
+When `k > l`, RC2 resumes after `k - 1` consecutive clean bases. The first recovered window excludes the candidate spanning the ambiguous base. When `k == l`, the sole candidate must be clean. On NC_007375.1 the N at zero-based offset 1325 therefore produces `A:34` for `k=35`, `l=31`. The integration test compares the original reference directly.
+
+To recover the previous rule, see [commit b3ee4e5](https://github.com/henriksson-lab/kraken2-pure-rs/commit/b3ee4e53984b6e4b7b115c13cee22461f9a0981b). Both `MinimizerScanner::is_ambiguous` and `classification_windows` in `src/minimizer.rs` required all `k` bases to be clean. That version reported `A:35` and adjusted the expected hit list in `tests/integration_test.rs`.
 
 ## Verification
 

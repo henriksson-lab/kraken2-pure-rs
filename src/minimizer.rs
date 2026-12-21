@@ -327,14 +327,19 @@ impl MinimizerScanner {
                     forward = ((forward << 2) | u64::from(code)) & self.lmer_mask;
                     reverse = (reverse >> 2) | (u64::from(code ^ 3) << (2 * (self.l - 1)));
                 }
-                // Any values spanning an invalid base have fallen out of
-                // both rolling words and the minimum by the next clean k-mer.
+                // RC2 resumes with four clean candidates when the oldest
+                // base is ambiguous. Exclude the stale fifth candidate.
                 let current = (forward.min(reverse) & seed) ^ self.toggle_mask;
                 let [a, b, c, d] = previous;
                 previous = [b, c, d, current];
                 if i + 1 >= self.k as usize {
+                    let a = if clean == self.k as usize - 1 {
+                        u64::MAX
+                    } else {
+                        a
+                    };
                     let minimum = a.min(b).min(c.min(d)).min(current);
-                    return Some((minimum ^ self.toggle_mask, clean < self.k as usize));
+                    return Some((minimum ^ self.toggle_mask, clean < self.k as usize - 1));
                 }
             }
             None
@@ -457,10 +462,10 @@ impl MinimizerScanner {
     /// Check if the current minimizer position is ambiguous.
     #[inline]
     pub fn is_ambiguous(&self) -> bool {
-        // queue_pos counts clean l-mers since the last ambiguous base.
-        // A complete k-mer needs k - l + 1 of them. The k == l path
-        // bypasses the queue and relies on last_ambig alone.
-        (self.k != self.l && self.queue_pos <= self.k - self.l) || self.last_ambig != 0
+        // Match RC2's recovery after k - l clean candidates. Commit
+        // b3ee4e5 required the entire k-mer to be clean in both paths.
+        // When k == l the queue is unused and last_ambig decides.
+        self.queue_pos < self.k - self.l || self.last_ambig != 0
     }
 
     /// Reverse complement of a k-mer (DNA only).
@@ -640,20 +645,29 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_until_whole_kmer_is_clean() {
+    fn ambiguity_recovery_matches_rc2() {
         for seq in ["ACGTNACGTACGT", "NNACNNACGTN", "ACGTACGTACGT"] {
             for k in 1..=8 {
-                let windows = seq
-                    .as_bytes()
-                    .windows(k)
-                    .map(|w| w.contains(&b'N'))
-                    .collect::<Vec<_>>();
                 for l in 1..=k {
+                    // With multiple candidates, RC2 permits an N only at
+                    // the very start of the window. A sole candidate must
+                    // be entirely clean.
+                    let skip = usize::from(k != l);
+                    let expected = seq
+                        .as_bytes()
+                        .windows(k)
+                        .map(|w| w[skip..].contains(&b'N'))
+                        .collect::<Vec<_>>();
                     let (_, flags) = collect_minimizers(seq, k as isize, l as isize);
-                    assert_eq!(flags, windows, "{seq}, k={k} l={l}");
+                    assert_eq!(flags, expected, "{seq}, k={k} l={l}");
                 }
             }
         }
+        let seq = format!("AN{}", "A".repeat(149));
+        let (_, flags) = collect_minimizers(&seq, 35, 31);
+        assert_eq!(flags.len(), 117);
+        assert!(flags[0]);
+        assert!(flags[1..].iter().all(|&ambiguous| !ambiguous));
     }
 
     #[test]

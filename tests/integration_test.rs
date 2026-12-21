@@ -147,21 +147,6 @@ fn test_classify_all_matches_reference() {
     let rust_output = fs::read_to_string(&output_file).unwrap();
     let ref_output = fs::read_to_string(&reference_output).unwrap();
 
-    // NC_007375.1 has one N at zero-based offset 1325. It lies in all
-    // 35 windows starting at 1291..=1325. RC2 calls the last one clean.
-    // Keep the original reference file intact and correct only this run.
-    let ref_output = ref_output
-        .lines()
-        .map(|line| {
-            if line.starts_with("C\tkraken:taxid|488241|NC_007375.1\t") {
-                line.replace("488241:582 A:34 488241:43", "488241:582 A:35 488241:42")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
     let rust_lines: Vec<&str> = rust_output.trim().lines().collect();
     let ref_lines: Vec<&str> = ref_output.trim().lines().collect();
 
