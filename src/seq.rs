@@ -747,7 +747,7 @@ impl BatchSequenceReader {
     }
 
     /// Refill an existing record, reusing its string allocations.
-    fn read_one_into(&mut self, out: &mut Sequence) -> bool {
+    pub(crate) fn read_one_into(&mut self, out: &mut Sequence) -> bool {
         if self.kseq.f.error.is_some() {
             return false;
         }

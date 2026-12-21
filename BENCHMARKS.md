@@ -2,28 +2,34 @@
 
 ## Kraken 2.18.0-RC2 and Rust 0.3.0
 
-Measured on 2026-12-21 using the standalone `classify` binaries from [upstream RC2](https://github.com/DerrickWood/kraken2/commit/8d0e7ad9429c08cb60840fc63b8f0c5c901af449) and this release with its updated lockfile. Each run processed five million read pairs against the same small reference database. The table shows medians of three trials per program and thread count. The percentage is the change in elapsed time relative to C++.
+Measured on 2026-12-21 using the standalone `classify` binaries from [upstream RC2](https://github.com/DerrickWood/kraken2/commit/8d0e7ad9429c08cb60840fc63b8f0c5c901af449) and this release with its updated lockfile. Each run processed five million read pairs against the same small reference database. Each entry is the median of three trials. Speedup is C++ median wall time divided by Rust median wall time.
 
-| Threads | C++ wall time | Rust wall time | Rust time vs. C++ | C++ peak RSS | Rust peak RSS |
+| Threads | C++ wall time | Rust wall time | Speedup | C++ peak RSS | Rust peak RSS |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 116.57 s | 121.16 s | +3.9% | 25.00 MiB | 3.12 MiB |
-| 4 | 30.46 s | 38.77 s | +27.3% | 90.29 MiB | 3.44 MiB |
-| 8 | 16.26 s | 24.64 s | +51.5% | 176.00 MiB | 3.75 MiB |
+| 1 | 134.23 s | 54.27 s | 2.47× | 24.69 MiB | 3.75 MiB |
+| 4 | 29.49 s | 15.76 s | 1.87× | 90.14 MiB | 6.25 MiB |
+| 8 | 15.16 s | 9.29 s | 1.63× | 176.00 MiB | 6.25 MiB |
 
-C++ completed this workload faster at each thread count. Rust used less peak resident memory. At four threads Rust used 3.44 MiB versus 90.29 MiB for C++, while taking 8.31 seconds longer. Peak RSS covers the whole process, including the small index. Larger indexes may change the memory comparison substantially.
+Rust finished faster at all three thread counts on this workload. At eight threads it saved 5.87 seconds per five million pairs. The small index makes peak memory a secondary consideration here. Larger databases can change the relative costs of scanning, hash lookups and I/O.
 
 ### Individual trials
 
 | Threads | Program | Wall times (s) | Peak RSS (KiB) |
 |---:|---|---|---|
-| 1 | C++ | 116.31, 116.57, 116.62 | 25600, 25280, 25600 |
-| 1 | Rust | 121.16, 126.43, 114.19 | 3200, 3200, 3200 |
-| 4 | C++ | 30.46, 36.12, 28.41 | 92496, 92056, 92456 |
-| 4 | Rust | 42.20, 38.77, 37.70 | 3520, 3520, 3520 |
-| 8 | C++ | 16.26, 20.36, 15.02 | 180672, 179176, 180228 |
-| 8 | Rust | 24.64, 82.52, 23.10 | 3840, 3840, 3840 |
+| 1 | C++ | 147.24, 134.23, 110.05 | 25280, 25280, 25600 |
+| 1 | Rust | 61.46, 54.27, 50.35 | 3840, 3840, 3840 |
+| 4 | C++ | 29.85, 29.09, 29.49 | 92308, 92732, 91980 |
+| 4 | Rust | 18.12, 15.30, 15.76 | 6400, 6400, 6400 |
+| 8 | C++ | 15.16, 14.40, 16.69 | 180452, 178764, 180228 |
+| 8 | Rust | 8.82, 9.29, 10.07 | 6400, 6400, 7040 |
 
-The thread order rotated between trials. The two programs ran sequentially at each setting, alternating which ran first. All 18 timings are included. The second eight-thread Rust trial took 82.52 seconds, more than three times either of its other trials. It used 203.39 CPU seconds over 82.52 wall seconds, averaging about 2.5 CPUs. Host contention may have contributed. The measurements do not establish the cause.
+The thread order rotated between trials. The two programs ran sequentially at each setting, alternating which ran first. All 18 timings are included. The host was shared. For example, the C++ single-thread times ranged from 110.05 to 147.24 seconds. Treat the ratios as measurements of this session.
+
+### What changed
+
+The [initial dependency refresh](https://github.com/henriksson-lab/kraken2-pure-rs/blob/b1677ff3a202c378fdf6857e5e9744c2b5856dc8/BENCHMARKS.md) measured Rust medians of 121.16, 38.77 and 24.64 seconds at one, four and eight threads. After that run, the Rust classifier began reusing read buffers and worker storage, advancing linear probes without division, and using a rolling minimum for the common five-candidate DNA window. Other window sizes, legacy reverse complements and protein inputs use the general scanner. The table above compares the revised implementation with fresh RC2 runs.
+
+As a separate check, three interleaved four-thread trials on 600,000 pairs gave a median of 5.54 seconds for the initial Rust build and 6.09 seconds for an experimental build omitting the extra ASCII and NUL checks. Removing those checks showed no speed benefit in that experiment. The release keeps validation enabled. The optimized Rust output matched the original Rust output byte for byte on all five million pairs.
 
 ## Output comparison
 

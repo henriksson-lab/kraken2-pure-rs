@@ -332,15 +332,15 @@ while let Some(minimizer) = scanner.next_minimizer() {
 
 ## Benchmark Notes
 
-On five million read pairs (1,510 Mbp total), Rust 0.3.0 and Kraken 2.18.0-RC2 agreed on every taxon assignment. Hit lists differed for 6,537 pairs because Rust counts both windows affected by an ambiguous second base.
+Rust 0.3.0 classified five million read pairs (1,510 Mbp total) in **9.29 seconds at eight threads**, compared with **15.16 seconds** for Kraken 2.18.0-RC2. The table shows medians of three trials per setting on a shared Xeon Gold 6138 host with the small repository reference database.
 
-C++ had the lower median wall time at all three thread counts. Each result is the median of three trials on a shared Xeon Gold 6138 host using the small repository reference database.
-
-| Threads | C++ wall time | Rust wall time | Rust time vs. C++ | C++ peak RSS | Rust peak RSS |
+| Threads | C++ wall time | Rust wall time | Speedup | C++ peak RSS | Rust peak RSS |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 116.57 s | 121.16 s | +3.9% | 25.00 MiB | 3.12 MiB |
-| 4 | 30.46 s | 38.77 s | +27.3% | 90.29 MiB | 3.44 MiB |
-| 8 | 16.26 s | 24.64 s | +51.5% | 176.00 MiB | 3.75 MiB |
+| 1 | 134.23 s | 54.27 s | 2.47× | 24.69 MiB | 3.75 MiB |
+| 4 | 29.49 s | 15.76 s | 1.87× | 90.14 MiB | 6.25 MiB |
+| 8 | 15.16 s | 9.29 s | 1.63× | 176.00 MiB | 6.25 MiB |
+
+Both programs agreed on every taxon assignment. Hit lists differed for 6,537 pairs because Rust counts both windows affected by an ambiguous second base.
 
 See [BENCHMARKS.md](https://github.com/henriksson-lab/kraken2-pure-rs/blob/main/BENCHMARKS.md) for the RC2 comparison, per-trial timings, peak memory use and the previous baseline.
 

@@ -169,21 +169,21 @@ impl Workspace {
 
     fn classify(
         &mut self,
-        mut first: Sequence,
-        mut second: Option<Sequence>,
+        first: &mut Sequence,
+        second: &mut Option<Sequence>,
         index: &MultiIndex,
         options: &ClassifyOptions,
         policy: MergePolicy,
         emit_kraken_output: bool,
     ) -> io::Result<MultiOutput> {
-        if let Some(second) = &second {
+        if let Some(second) = second.as_ref() {
             if options.check_pair_order {
-                check_mates(&first, second)?;
+                check_mates(first, second)?;
             }
         }
         if options.minimum_quality_score > 0 {
-            mask_low_quality_bases(&mut first, options.minimum_quality_score);
-            if let Some(second) = &mut second {
+            mask_low_quality_bases(first, options.minimum_quality_score);
+            if let Some(second) = second.as_mut() {
                 mask_low_quality_bases(second, options.minimum_quality_score);
             }
         }
@@ -206,7 +206,7 @@ impl Workspace {
             let mut part_counters = TaxonCounters::new();
             self.part_hits.clear();
             let (total, groups) = scan_fragment(
-                &first,
+                first,
                 second.as_ref(),
                 &partition.hash,
                 partition.taxon_ids.len(),
@@ -307,7 +307,7 @@ impl Workspace {
                 let mut line = String::new();
                 if emit_kraken_output {
                     format_classification_header(
-                        &first,
+                        first,
                         second.as_ref(),
                         &index.taxonomy,
                         options,
@@ -320,8 +320,6 @@ impl Workspace {
                 return Ok(MultiOutput {
                     call,
                     line,
-                    first,
-                    second,
                     counters,
                 });
             }
@@ -367,8 +365,6 @@ fn resolve_merged_hits(
 struct MultiOutput {
     call: TaxId,
     line: String,
-    first: Sequence,
-    second: Option<Sequence>,
     counters: TaxonCounters,
 }
 
@@ -442,15 +438,13 @@ pub(crate) fn classify_multi(
             |workspace, (first, second)| {
                 workspace.classify(first, second, &index, &options, policy, emit_kraken_output)
             },
-            |result| {
+            |(first, second), result| {
                 let MultiOutput {
                     call,
                     line,
-                    first,
-                    second,
                     counters: local,
                 } = result;
-                outputs.process_output(call, &line, &first, second.as_ref(), &mut stats)?;
+                outputs.process_output(call, &line, first, second.as_ref(), &mut stats)?;
                 for (taxon, counter) in local {
                     counters.entry(taxon).or_default().merge(&counter);
                 }

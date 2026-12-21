@@ -968,18 +968,18 @@ fn scan_fragment(
                 seq_str
             };
 
-            scanner.load_sequence(scan_seq, 0, usize::MAX);
+            let mut windows = scanner.classification_windows(scan_seq);
             let mut last_minimizer = None;
             let mut last_taxon = 0;
             loop {
                 let mut count = 0;
                 let mut lookup_count = 0;
                 for hit in &mut buffer[..batch_size] {
-                    let Some(minimizer) = scanner.next_minimizer() else {
+                    let Some((minimizer, ambiguous)) = windows.next() else {
                         break;
                     };
                     count += 1;
-                    if scanner.is_ambiguous() {
+                    if ambiguous {
                         *hit = ScanHit::Ambiguous;
                     } else if last_minimizer == Some(minimizer) {
                         *hit = ScanHit::Repeat;
@@ -1371,25 +1371,39 @@ impl FragmentReader {
         })
     }
 
+    #[cfg(test)]
     fn read_batch(&mut self) -> Vec<Fragment> {
+        let mut batch = Vec::new();
+        self.refill(&mut batch);
+        batch
+    }
+
+    fn refill(&mut self, batch: &mut Vec<Fragment>) {
         const BATCH_BYTES: usize = 3 * 1024 * 1024;
         if self.missing_mate {
-            return Vec::new();
+            batch.clear();
+            return;
         }
         let paired = self.interleaved || self.second.is_some();
-        let limit = if paired || !self.regular_files {
+        let limit = if !self.regular_files {
             256
+        } else if paired {
+            1024
         } else {
             65536
         };
         let payload =
             |seq: &Sequence| seq.header.len() + seq.comment.len() + seq.seq.len() + seq.quals.len();
-        let mut batch = Vec::new();
+        let mut filled = 0;
         let mut remaining = BATCH_BYTES;
-        while batch.len() < limit && remaining != 0 {
+        while filled < limit && remaining != 0 {
+            if filled == batch.len() {
+                batch.push(Fragment::default());
+            }
+            let (first, second) = &mut batch[filled];
             // Read the two streams in lockstep. Filling a whole block from
             // the first pipe can stall a writer alternating between mates.
-            let Some(first) = self.first.read_one() else {
+            if !self.first.read_one_into(first) {
                 // Only probe the other stream for unmatched mates at clean
                 // EOF. A producer may leave it open after a hard failure.
                 if self.first.has_read_error() {
@@ -1400,25 +1414,21 @@ impl FragmentReader {
                 }
                 break;
             };
-            let second = if self.interleaved {
-                self.first.read_one()
-            } else {
-                self.second.as_mut().and_then(BatchSequenceReader::read_one)
-            };
-            if paired && second.is_none() {
-                // Let finish report a malformed record or read failure first.
-                self.missing_mate = true;
-                break;
-            }
-            // A single large fragment can exceed the budget. Always keep
-            // mates together and stop before starting the next fragment.
-            remaining = remaining.saturating_sub(payload(&first));
-            if let Some(mate) = &second {
+            remaining = remaining.saturating_sub(payload(first));
+            if paired {
+                let mate = second.get_or_insert_with(Sequence::default);
+                let input = self.second.as_mut().unwrap_or(&mut self.first);
+                if !input.read_one_into(mate) {
+                    // Let finish report a malformed record or read failure first.
+                    self.missing_mate = true;
+                    break;
+                }
                 remaining = remaining.saturating_sub(payload(mate));
             }
-            batch.push((first, second));
+            filled += 1;
         }
-        batch
+        // A short final batch must not emit leftover records from a prior fill.
+        batch.truncate(filled);
     }
 
     fn finish(self) -> io::Result<()> {
@@ -1436,26 +1446,45 @@ impl FragmentReader {
     }
 }
 
+// Bound retained string storage when batches mix very long and short records.
+fn recycle_batch(batch: &mut Vec<Fragment>) {
+    let capacity = |s: &Sequence| {
+        s.header.capacity() + s.comment.capacity() + s.seq.capacity() + s.quals.capacity()
+    };
+    let mut budget = 6 * 1024 * 1024;
+    for (i, (first, second)) in batch.iter().enumerate() {
+        let bytes = capacity(first) + second.as_ref().map_or(0, capacity);
+        if bytes > budget {
+            batch.truncate(i);
+            break;
+        }
+        budget -= bytes;
+    }
+}
+
 /// Use bounded read-ahead for regular files and keep output in input order.
 fn process_fragment_batches<S: Send, T: Send>(
     mut reader: FragmentReader,
     threads: usize,
     init: impl Fn() -> S + Sync,
-    classify: impl Fn(&mut S, Fragment) -> io::Result<T> + Sync,
-    mut write: impl FnMut(T) -> io::Result<()>,
+    classify: impl Fn(&mut S, &mut Fragment) -> io::Result<T> + Sync,
+    mut write: impl FnMut(&Fragment, T) -> io::Result<()>,
 ) -> io::Result<()> {
     use rayon::prelude::*;
 
     if threads <= 1 {
         let mut state = init();
+        let mut batch = Vec::new();
         loop {
-            let batch = reader.read_batch();
+            reader.refill(&mut batch);
             if batch.is_empty() {
                 return reader.finish();
             }
-            for fragment in batch {
-                write(classify(&mut state, fragment)?)?;
+            for fragment in &mut batch {
+                let result = classify(&mut state, fragment)?;
+                write(fragment, result)?;
             }
+            recycle_batch(&mut batch);
         }
     }
 
@@ -1463,34 +1492,45 @@ fn process_fragment_batches<S: Send, T: Send>(
         .num_threads(threads)
         .build()
         .map_err(io::Error::other)?;
-    let mut write_batch = |batch: Vec<Fragment>| -> io::Result<()> {
-        let results = pool.install(|| {
+    let mut results = Vec::new();
+    let mut write_batch = |batch: &mut Vec<Fragment>| -> io::Result<()> {
+        let batch_len = batch.len();
+        pool.install(|| {
             batch
-                .into_par_iter()
+                .par_iter_mut()
+                // Amortize workspace setup across short reads. Long records
+                // can fill the byte budget well before the count limit.
+                .with_min_len((batch_len / threads / 4).clamp(1, 16))
                 .map_init(&init, &classify)
-                .collect::<Vec<_>>()
+                .collect_into_vec(&mut results)
         });
-        for result in results {
-            write(result?)?;
+        for (fragment, result) in batch.iter().zip(results.drain(..)) {
+            write(fragment, result?)?;
         }
+        recycle_batch(batch);
         Ok(())
     };
     if !reader.regular_files {
         // A pipe or stdin could block indefinitely after an output failure.
         // Keep reads synchronous for these inputs so no read-ahead must finish.
+        let mut batch = Vec::new();
         loop {
-            let batch = reader.read_batch();
+            reader.refill(&mut batch);
             if batch.is_empty() {
                 return reader.finish();
             }
-            write_batch(batch)?;
+            write_batch(&mut batch)?;
         }
     }
 
     std::thread::scope(|scope| {
         let (sender, receiver) = crossbeam::channel::bounded(1);
+        // Return completed buffers opportunistically. Neither side waits
+        // for recycling, so early read and write failures cannot deadlock.
+        let (recycle, spare) = crossbeam::channel::bounded(1);
         let input = std::thread::Builder::new().spawn_scoped(scope, move || loop {
-            let batch = reader.read_batch();
+            let mut batch = spare.try_recv().unwrap_or_default();
+            reader.refill(&mut batch);
             if batch.is_empty() {
                 return reader.finish();
             }
@@ -1499,8 +1539,9 @@ fn process_fragment_batches<S: Send, T: Send>(
             }
         })?;
         let output = (|| {
-            for batch in &receiver {
-                write_batch(batch)?;
+            for mut batch in &receiver {
+                write_batch(&mut batch)?;
+                let _ = recycle.try_send(batch);
             }
             Ok(())
         })();
@@ -1549,22 +1590,26 @@ fn process_files(
             hit_counts: HashMap::new(),
             tx_frames: Vec::new(),
         },
-        |workspace, (mut first, mut second)| {
-            if let Some(second) = &second {
+        |workspace, (first, second)| {
+            if let Some(second) = second.as_ref() {
                 if classify_opts.check_pair_order {
-                    check_mates(&first, second)?;
+                    check_mates(first, second)?;
                 }
             }
             if classify_opts.minimum_quality_score > 0 {
-                mask_low_quality_bases(&mut first, classify_opts.minimum_quality_score);
-                if let Some(second) = &mut second {
+                mask_low_quality_bases(first, classify_opts.minimum_quality_score);
+                if let Some(second) = second.as_mut() {
                     mask_low_quality_bases(second, classify_opts.minimum_quality_score);
                 }
             }
             let mut counters = TaxonCounters::new();
-            let mut output = String::new();
+            let mut output = if emit_output {
+                String::with_capacity(first.header.len() + 64)
+            } else {
+                String::new()
+            };
             let call = classify_sequence_impl(
-                &first,
+                first,
                 second.as_ref(),
                 hash,
                 taxonomy,
@@ -1578,13 +1623,13 @@ fn process_files(
                 tag_minimizers,
                 emit_output.then_some(&mut output),
             )?;
-            Ok((first, second, call, output, counters))
+            Ok((call, output, counters))
         },
-        |(first, second, call, output, counters)| {
+        |(first, second), (call, output, counters)| {
             for (taxon, counter) in counters {
                 taxon_counters.entry(taxon).or_default().merge(&counter);
             }
-            outputs.process_output(call, &output, &first, second.as_ref(), stats)
+            outputs.process_output(call, &output, first, second.as_ref(), stats)
         },
     );
     outputs.flush_reads()?;
@@ -2276,6 +2321,38 @@ mod tests {
             reader.finish().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn recycled_batches_replace_every_field_and_drop_unused_slots() {
+        let first = "@old/1 old comment\nAAAA\n+\nIIII\n@old/2 old comment\nTTTT\n+\nIIII\n";
+        let last = "@new/1\nC\n+\n!\n@new/2\nG\n+\n#\n";
+        let mut reader = FragmentReader {
+            first: BatchSequenceReader::from_reader(io::Cursor::new(first.repeat(1024) + last)),
+            second: None,
+            interleaved: true,
+            missing_mate: false,
+            regular_files: true,
+        };
+        let mut batch = Vec::new();
+        reader.refill(&mut batch);
+        assert_eq!(batch.len(), 1024);
+        recycle_batch(&mut batch);
+        reader.refill(&mut batch);
+        assert_eq!(batch.len(), 1);
+        let (left, right) = &batch[0];
+        let right = right.as_ref().unwrap();
+        assert_eq!(
+            (&*left.header, &*left.comment, &*left.seq, &*left.quals),
+            ("new/1", "", "C", "!")
+        );
+        assert_eq!(
+            (&*right.header, &*right.comment, &*right.seq, &*right.quals),
+            ("new/2", "", "G", "#")
+        );
+        reader.refill(&mut batch);
+        assert!(batch.is_empty());
+        reader.finish().unwrap();
     }
 
     #[test]

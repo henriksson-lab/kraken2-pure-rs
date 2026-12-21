@@ -489,7 +489,6 @@ impl CompactHashTable {
         let compacted_key = hc >> (64 - self.key_bits);
         let mut idx = lookup.index;
         let first_idx = idx;
-        let mut step: usize = 0;
 
         loop {
             let cell = self.read_cell(idx);
@@ -500,10 +499,12 @@ impl CompactHashTable {
             if cell >> self.value_bits == compacted_key {
                 return value;
             }
-            if step == 0 {
-                step = self.second_hash(hc);
+            // Linear probing advances by exactly one. Wrap without
+            // repeating an integer division on every collision.
+            idx += 1;
+            if idx == self.capacity {
+                idx = 0;
             }
-            idx = (idx + step) % self.capacity;
             if idx == first_idx {
                 break; // exhausted table
             }
@@ -786,6 +787,23 @@ unsafe impl Sync for CompactHashTable {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_probe_wraps_and_stops_after_a_full_cycle() {
+        let keys: Vec<_> = (0..100)
+            .filter(|&key| murmurhash3(key) % 3 == 2)
+            .take(4)
+            .collect();
+        for width in [32, 40] {
+            let table = CompactHashTable::new(3, width - 8, 8);
+            for (i, &key) in keys[..3].iter().enumerate() {
+                let value = (i + 1) as HValue;
+                assert!(table.compare_and_set(key, value, &mut 0));
+                assert_eq!(table.get(key), value);
+            }
+            assert_eq!(table.get(keys[3]), 0);
+        }
+    }
 
     #[test]
     fn parallel_counts_match_serial_across_uneven_ranges() {

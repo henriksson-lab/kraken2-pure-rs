@@ -292,6 +292,55 @@ impl MinimizerScanner {
         self.last_ambig = 0;
     }
 
+    /// Stream one (minimum, ambiguous) pair per complete window.
+    /// The default DNA window has five candidates. Keeping the last four
+    /// in registers avoids maintaining a deque for such a short minimum.
+    pub(crate) fn classification_windows<'a>(
+        &'a mut self,
+        sequence: &'a str,
+    ) -> impl Iterator<Item = (u64, bool)> + 'a {
+        let short = self.dna && self.revcom_version != 0 && self.k - self.l == 4;
+        if !short {
+            self.load_sequence(sequence, 0, usize::MAX);
+        }
+        let mut bases = sequence.bytes().enumerate();
+        let mut forward = 0u64;
+        let mut reverse = 0u64;
+        let mut previous = [0u64; 4];
+        let mut clean = 0usize;
+        let seed = if self.spaced_seed_mask == 0 {
+            u64::MAX
+        } else {
+            self.spaced_seed_mask
+        };
+        std::iter::from_fn(move || {
+            if !short {
+                let value = self.next_minimizer()?;
+                return Some((value, self.is_ambiguous()));
+            }
+            for (i, base) in bases.by_ref() {
+                let code = self.lookup_table[base as usize];
+                if code == 0xff {
+                    clean = 0;
+                } else {
+                    clean += 1;
+                    forward = ((forward << 2) | u64::from(code)) & self.lmer_mask;
+                    reverse = (reverse >> 2) | (u64::from(code ^ 3) << (2 * (self.l - 1)));
+                }
+                // Any values spanning an invalid base have fallen out of
+                // both rolling words and the minimum by the next clean k-mer.
+                let current = (forward.min(reverse) & seed) ^ self.toggle_mask;
+                let [a, b, c, d] = previous;
+                previous = [b, c, d, current];
+                if i + 1 >= self.k as usize {
+                    let minimum = a.min(b).min(c.min(d)).min(current);
+                    return Some((minimum ^ self.toggle_mask, clean < self.k as usize));
+                }
+            }
+            None
+        })
+    }
+
     /// Returns the next minimizer, or None if exhausted.
     #[inline]
     pub fn next_minimizer(&mut self) -> Option<u64> {
@@ -448,6 +497,43 @@ impl MinimizerScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classification_windows_match_general_scanner() {
+        for (k, l, dna, version) in [
+            (5, 1, true, 1),
+            (12, 8, true, 1),
+            (35, 31, true, 1),
+            (35, 31, true, 0),
+            (15, 11, false, 1),
+            (31, 31, true, 1),
+            (37, 31, true, 1),
+        ] {
+            for (seed, toggle) in [(0, 0), (0x1234_5678_9999_5678, 0x87ab_cdef_3000_1122)] {
+                let mut reference = MinimizerScanner::new(k, l, seed, dna, toggle, version);
+                let mut fast = MinimizerScanner::new(k, l, seed, dna, toggle, version);
+                let text = "aCgTTGCAAAGTCTTGCgagacatTGGCCGTTTCTA".repeat(4);
+                for len in [0, k as usize - 1, k as usize, text.len()] {
+                    for pos in 0..=len {
+                        let mut seq = text[..len].to_string();
+                        if pos < len {
+                            seq.replace_range(pos..pos + 1, "N");
+                        }
+                        reference.load_sequence(&seq, 0, usize::MAX);
+                        let mut actual = fast.classification_windows(&seq);
+                        while let Some(value) = reference.next_minimizer() {
+                            let (observed, ambiguous) = actual.next().unwrap();
+                            assert_eq!(ambiguous, reference.is_ambiguous());
+                            if !ambiguous {
+                                assert_eq!(observed, value);
+                            }
+                        }
+                        assert_eq!(actual.next(), None);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn rejects_invalid_scanner_dimensions() {

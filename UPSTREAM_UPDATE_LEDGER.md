@@ -329,9 +329,15 @@ The list records the review in ancestry order, including upstream-only changes a
 - An incomplete local index fails before discovery can select a backup directory. A partition parent can still supply a shared taxonomy. Classification, inspection and saved merges reject output and log paths that would introduce incomplete sibling indexes, including through directory links.
 - Two consecutive rounds of parallel static review with three reviewers each found no remaining medium or higher issues in the reviewed paths.
 
+## Release performance checks
+
+- The updated lockfile keeps `ureq` at 3.3.0. The unused `noodles` dependency was removed.
+- The classifier reuses input and result buffers, groups short reads for worker reuse and avoids division on each linear probe. A streaming path handles five-candidate DNA windows. Tests compare it against the general scanner, including ambiguous bases, seed masks, short sequences and legacy indexes.
+- All existing input checks remain enabled. The [paired-read benchmark](BENCHMARKS.md) records the validation experiment, all timed runs, and the difference between RC2 and Rust hit lists. The optimized Rust output was byte-identical to the previous Rust output for all five million pairs.
+
 ## Verification
 
-- The Rust suite passed 263 unit tests, 30 integration tests, and three doctests with the reference checked out at the target revision.
+- The Rust suite passed 266 unit tests, 30 integration tests, and three doctests with the reference checked out at the target revision.
 - The library passed an i686 Linux compile check using Zig for native dependencies. Runtime tests ran on x86-64 Linux.
 - Split-header stdin tests passed for gzip, bzip2 and xz. Standalone `-F` output, `-d` dumps and reports matched RC2 byte for byte with sparse and dense sketches. A deterministic build spanning multiple subblocks produced an identical 24,000-cell hash table.
 - Differential checks against the RC2 C++ build matched 32-bit and 40-bit database classifications and reports with buffered and memory-mapped input. Checks also matched single-database inspection in four modes, standard partitioned inspection, plain and paired classification across two to four databases, and saved-result merging. RC2 aborted on one very short paired-read fixture that Rust processed successfully.
