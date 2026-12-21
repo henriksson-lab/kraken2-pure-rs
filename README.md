@@ -8,7 +8,7 @@ records how the changes apply to the Rust implementation.
 
 This crate provides both a command-line tool and a library for classifying biological sequences against a Kraken 2 database.
 
-* 2026-12-21 — 0.3.0 updates the port to Kraken 2.18.0-RC2 with 40-bit hash tables, partitioned databases, multi-database classification, and correctness fixes. Some Rust API signatures changed.
+* 2026-12-21: 0.3.0 updates the port to Kraken 2.18.0-RC2 with 40-bit hash tables, partitioned databases, multi-database classification, and correctness fixes. Some Rust API signatures changed.
 * 2026-12-19: 0.2.1, new audit with several fixes. Byte-identical to original on real data; older databases now load; half the RAM when loading
 * 2026-08-01: CI added
 * 2026-05-02: Made it easier to access internals as a library
