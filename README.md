@@ -32,7 +32,7 @@ But:
 
 * **This approach should still be considered experimental**. The LLM technology is immature and has sharp corners. But there are opportunities to reap, and the genie is not going back into the bottle. This translation is as much aimed to learn how to improve the technology and get feedback on the results.
 * Translations are not endorsed by the original authors unless otherwise noted. **Do not send bug reports to the original developers**. Use our Github issues page instead.
-* **Do not treat any benchmark here as a general performance claim**. They are used to evaluate the translation on specific workloads. Current measurements are kept in [BENCHMARKS.md](BENCHMARKS.md), and the current `classify` comparison is a fair optimized-build benchmark for this repository rather than a marketing number
+* **Benchmark results depend on the workload.** See the [benchmark notes](#benchmark-notes) for the data, hardware and build settings used.
 * **Check the original Github pages for information about the package**. This README is kept sparse on purpose. It is not meant to be the primary source of information
 * **If you are the author of the original code and wish to move to Rust, you can obtain ownership of this repository and crate**. Until then, our commitment is to offer an as-faithful-as-possible translation of a snapshot of your code. If we find serious bugs, we will report them to you. Otherwise we will just replicate them, to ensure comparability across studies that claim to use package XYZ v.666. Think of this like a fancy Ubuntu .deb-package of your software - that is how we treat it
 
@@ -330,27 +330,21 @@ while let Some(minimizer) = scanner.next_minimizer() {
 }
 ```
 
-## Output Format
-
 ## Benchmark Notes
 
-Original benchmark baseline: upstream Kraken 2 commit `e2dae1035468` (`v2.17.1-11-ge2dae10`).
+On five million read pairs (1,510 Mbp total), Rust 0.3.0 and Kraken 2.18.0-RC2 agreed on every taxon assignment. Hit lists differed for 6,537 pairs because Rust counts both windows affected by an ambiguous second base.
 
-The current stored benchmark is in [BENCHMARKS.md](BENCHMARKS.md).
+C++ had the lower median wall time at all three thread counts. Each result is the median of three trials on a shared Xeon Gold 6138 host using the small repository reference database.
 
-The most recent real-data `classify` benchmark uses a `5,000,000` read-pair subset (`1,510 Mbp` per mate) from `/husky/henriksson/atrandi/rawdata/241206_novaseq_wgs3/filtered`, taskset-pinned to 16 cores, 3 interleaved trials per row, output to `/dev/null`, against the repository reference DB. The rerun used the archived benchmark Rust binary `.bench/classify.release.lto-on` and bundled C++ `kraken2/src/classify`; detailed commands and per-trial rows are staged in `benchmarks/kraken-rs.tsv` in the presentation repo.
+| Threads | C++ wall time | Rust wall time | Rust time vs. C++ | C++ peak RSS | Rust peak RSS |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 116.57 s | 121.16 s | +3.9% | 25.00 MiB | 3.12 MiB |
+| 4 | 30.46 s | 38.77 s | +27.3% | 90.29 MiB | 3.44 MiB |
+| 8 | 16.26 s | 24.64 s | +51.5% | 176.00 MiB | 3.75 MiB |
 
-| Threads | C++ median | Rust median | Rust faster by |
-|---|---:|---:|---:|
-| `-p 1` | `82.58 s` | `62.09 s` | `25%` |
-| `-p 4` | `21.53 s` | `18.21 s` | `15%` |
-| `-p 8` | `11.69 s` | `17.19 s` | `-47%` |
+See [BENCHMARKS.md](https://github.com/henriksson-lab/kraken2-pure-rs/blob/main/BENCHMARKS.md) for the RC2 comparison, per-trial timings, peak memory use and the previous baseline.
 
-A 600k smoke output from the same binaries was byte-identical (SHA-256 `2c8fa322800bf7c26784e913b655b7ac3a7a5a6684d0fd90962928c162bee658`). Preserved 5M `-p 4` outputs are also byte-identical (SHA-256 `226edc173dfa4d048b3992c7fe2344064d65765e01279d4175e1c2f43fc62f9b`). The timed rerun wrote output to `/dev/null`.
-
-Earlier `600,000` read-pair runs are kept in [BENCHMARKS.md](BENCHMARKS.md) for context. On a `-p 4` `600k` measurement, peak RSS was C++ `187,568 kB` vs Rust `59,812 kB` (`68%` less for Rust).
-
-Those numbers are specific to these workloads and should be read as translation-evaluation data, not as a blanket speed claim. For this repository they are a fair benchmark: both sides used normal optimized builds, neither side used `-march=native`, and checking Rust with and without LTO showed only a small effect.
+## Output Format
 
 The classification output follows the standard Kraken 2 format:
 
